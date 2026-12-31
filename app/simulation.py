@@ -1445,9 +1445,15 @@ class TinyvilleSimulation:
                     if m.group(1) in (person.name, person.first_name):
                         speaker = person
                 line = line[m.end():].strip()
+            # Small models occasionally leak JSON punctuation into a spoken line.
+            line = re.sub(r"\s*[\]\}]+\s*$", "", line).strip()
             line = line.strip('"').strip()
             if len(line) >= 2 and line[0] == "'" and line[-1] == "'":
                 line = line[1:-1].strip()
+            elif len(line) >= 3 and line[0] in "\"'" and line[-2] == line[0] and line[-1] in ".!?":
+                line = line[1:-2].strip() + line[-1]
+            if line.endswith(","):
+                line = line[:-1].rstrip() + "."
             if line:
                 turns.append({"speaker": speaker.name, "text": line[:100]})
         if len(turns) >= 2 and turns[0]["speaker"] == turns[1]["speaker"]:
