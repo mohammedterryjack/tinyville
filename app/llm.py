@@ -170,7 +170,7 @@ class LocalLLMClient:
         # Per-type real-time rate limits (calls/minute). 0 disables the limit.
         self.buckets: Dict[str, _Bucket] = {
             "conversation": _Bucket(float(os.environ.get("LLM_CONV_PER_MIN", "0")), 3),
-            "reflection": _Bucket(float(os.environ.get("LLM_REFLECT_PER_MIN", "6")), 1),
+            "reflection": _Bucket(float(os.environ.get("LLM_REFLECT_PER_MIN", "0")), 1),
         }
 
         self._lock = threading.Lock()
