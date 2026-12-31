@@ -11,30 +11,55 @@ Stanford's **Generative Agents (Smallville)** (Park et al., UIST '23, [arXiv 230
 
 ## Every Smallville task: what the original used, and what Tinyville uses now
 
+All non-LLM work runs on the CPU. "GPU LLM" means the main Qwen3-1.7B model. The CPU small LLM (Qwen3-0.6B) is used only when `CPU_LLM=on`. Costs below 1 second are rough measurements or estimates from the box; GPU times are based on the Jetson's previously observed average of 6.2 s per call.
+
 | Task | Original Stanford code | Tinyville now | Where it runs | Rough cost per call |
 | --- | --- | --- | --- | --- |
-| Perception (what is nearby) | Code: reads nearby tiles, agents and events from the maze | Code: same maze lookups, checked every 3 sim-minutes for encounters | CPU | < 0.1 ms |
-| Choosing a location / arena / object | LLM prompt picks the sector, arena and object for the next action | Code: the active schedule block names the sector; `Maze.pick_tile` picks a reachable tile in the town's main walkable area | CPU | < 0.1 ms |
-| Pathfinding / movement | Code: A* on the maze | Code: A* with a cache; agents re-path if a chat interrupted them | CPU | ~2 ms new route, ~0.001 ms cached |
-| Daily plan | LLM prompt writes the day's broad plan | Code: persona-seeded schedule templates (`SCHEDULES`), with the party inserted for agents who know about it | CPU | < 0.1 ms |
-| Daily "intent" line (flavour) | Not in the original (part of the daily plan) | GPU LLM Qwen3-1.7B, one batched call for up to 5 residents per day. With `CPU_LLM=on` it moves to the small CPU LLM Qwen3-0.6B | GPU (CPU if `CPU_LLM=on`) | ~6–10 s per batch on the Jetson GPU; ~5.6 s on the box CPU for 0.6B |
-| Hourly plan / task decomposition | LLM prompts break the day into hours, then into 5–15 minute tasks | Code: schedule blocks are the hourly plan; the activity text and the location always come from the same block | CPU | < 0.1 ms |
-| Importance (poignancy) scoring | LLM prompt scores each memory 1–10 | Code: keyword and novelty heuristic (`score_importance`) | CPU | < 0.1 ms |
-| Embeddings | OpenAI embedding API | Non-LLM AI model: all-MiniLM-L6-v2 int8 ONNX, with an LRU cache capped at 2048 entries | CPU | ~2 ms uncached, ~0 ms cached |
-| Memory retrieval | Code over embeddings: recency + importance + relevance | Code over MiniLM embeddings with the same three factors (weights 0.6 / 0.8 / 1.6); memory stream capped at 320 nodes per agent, story memories kept | CPU | < 1 ms |
-| Deciding whether to react to another agent | LLM prompt decides whether to talk | Code: distance, same public place, pair cooldown (`CHAT_COOLDOWN_MIN`), and a 35% chance of stopping when walking past | CPU | < 0.1 ms |
-| Small talk | LLM prompt writes the dialogue | Non-LLM AI: a line bank retrieved by MiniLM similarity, filtered by tone (new/familiar), time of day and place, with slot filling (`LineBank`) | CPU | ~5–10 ms per chat |
-| Relationship / tone | Implicit in LLM prompts and memory | Code: affinity matrix updated after each chat (`Relationships`) | CPU | < 0.01 ms |
-| Escalate decision (should this chat use the LLM?) | Not in the original (every chat used the LLM) | Non-LLM AI: a small logistic-regression scorer on news, first meeting, affinity, idle and social hour (`EscalationScorer`), plus per-agent and per-pair daily caps | CPU | < 0.01 ms |
-| News sharing (party, mayoral run) | LLM dialogue, and the listener stores the news | Code: template news lines; the news is stored straight away. Each topic is passed on with probability `NEWS_SHARE_PROB`=0.05 (party) or `MAYOR_SHARE_PROB`=0.02, ×2.2 when Isabella or Sam is the teller | CPU | < 0.1 ms |
-| News conversation wording | LLM prompt writes the dialogue | GPU LLM Qwen3-1.7B rewrites some news chats (3 turns); the template text shows instantly and is replaced when the LLM replies | GPU | ~6–8 s |
-| Reflections | LLM prompts: focal points, then insights | Non-LLM AI at night: central memories by MiniLM centroid plus KeyBERT-style keywords. Optional one LLM insight per agent per night (`LLM_REFLECTIONS=1`), routed to the CPU small LLM when `CPU_LLM=on` | CPU (LLM insight: GPU, or CPU small LLM) | ~10–30 ms in code; ~5 s if the LLM insight is on |
-| Interviews (player asks an agent) | LLM prompt with retrieved memories | GPU LLM Qwen3-1.7B with the top retrieved memories; always top priority | GPU | ~3–6 s |
-| Whispers (player plants a memory) | Code: stores the memory | Code: stores the memory and updates what the agent knows | CPU | < 0.1 ms |
-| Emoji / current action description | LLM prompt | Code: emoji and activity from the schedule block | CPU | < 0.01 ms |
+| Perception (what is nearby) | Code: scans tiles within the agent's vision radius and stores nearby events | Code: map-tile lookup for the current place; compares residents every 3 sim-minutes to find encounters. Does not store every observed event | Code, CPU | < 0.1 ms |
+| Pathfinding and movement | Code: path finder over the map | Code: cached A*; finds a new route if a chat interrupted the old one; moves up to 3 tiles per sim-minute | Code, CPU | ~2 ms new route, ~0.001 ms cached |
+| Choosing a location, room or object | LLM prompts choose the sector, then the room, then the object | Code: the schedule names the place; `Maze.pick_tile` picks a reachable tile. Does not separately choose an object for each action | Code, CPU | < 0.1 ms |
+| Wake-up and bed time | LLM prompt | Code: fixed times in each resident's schedule | Code, CPU | < 0.1 ms |
+| Daily plan | LLM prompt writes a broad daily plan | Code: persona-specific schedule templates (`SCHEDULES`) | Code, CPU | < 0.1 ms |
+| Daily status and intent | LLM prompts rewrite the resident's status from recent memories | GPU LLM writes one short intent per resident, batched 5 per call. Optional CPU small LLM takes this job | GPU LLM; CPU small LLM if `CPU_LLM=on` | ~6–10 s per batch |
+| Hourly plan | LLM prompt expands the day into an hourly schedule | Code: selects the schedule block whose start time has passed | Code, CPU | < 0.1 ms |
+| Task decomposition | LLM prompts split each activity into smaller tasks | Code: each schedule block is already the activity; no separate fine-grained decomposition | Code, CPU | < 0.1 ms |
+| Inserting new activities (party attendance) | LLM prompt revises the remaining schedule | Code: inserts the Tuesday 17:00–19:00 party for residents who heard about it | Code, CPU | < 0.1 ms |
+| Emoji and action description | LLM prompts generate an emoji and action description | Code: emoji and text come from the schedule; while walking, the label says where the resident is going | Code, CPU | < 0.01 ms |
+| Updating objects and object state | LLM prompts describe changes to objects | Not simulated; objects do not change state | — | — |
+| Embeddings | OpenAI embedding API | Local all-MiniLM-L6-v2 int8 ONNX, with a cache of at most 2048 entries | Non-LLM AI, CPU | ~2 ms uncached, near 0 cached |
+| Importance scoring | LLM prompt scores each memory | Code: keyword and novelty heuristic (`score_importance`) | Code, CPU | < 0.1 ms |
+| Memory keywords and event triples | LLM prompts extract subject, action and object keywords | Code: simple keyword extraction | Code, CPU | < 0.1 ms |
+| Memory retrieval | Code ranks memories by recency, importance and embedding relevance | Code ranks by the same three factors using MiniLM embeddings | Code + non-LLM AI, CPU | < 1 ms |
+| Forgetting old memories | Memories carry expiration times | Code: keeps up to 120 memories per resident, preferring story memories and reflections | Code, CPU | < 0.1 ms |
+| Reaction decisions / deciding to talk | LLM prompts decide whether to react or start a conversation | Code: nearby awake residents talk unless the pair talked within 50 sim-minutes; passing residents stop 35% of the time if there is no news. After a chat, residents resume their route | Code, CPU | < 0.1 ms |
+| Relationships | LLM prompts summarize the relationship between two residents | Code: affinity matrix seeded from initial memories and increased after each chat | Code, CPU | < 0.01 ms |
+| Escalate decision (use the LLM for this chat?) | None; conversations used the LLM | Small logistic-regression scorer with fixed weights (`EscalationScorer`), only for news chats, within daily and rate limits | Non-LLM AI, CPU | < 0.01 ms |
+| Small talk | LLM prompt writes the dialogue | MiniLM retrieves matching lines from a line bank by relationship, time and place; code fills in names and activities | Non-LLM AI, CPU | ~1–10 ms per chat |
+| Spreading news | LLM dialogue; listeners store what they heard | Code: each topic is shared with probability 0.06 for the party and 0.02 for the election (2.2× when Isabella or Sam is telling it). News is stored immediately | Code, CPU | < 0.1 ms |
+| News conversation wording | LLM prompt writes the dialogue | Code shows a template exchange immediately; GPU LLM rewrites selected ones while the chat is still active | GPU LLM, with code fallback | ~6–8 s |
+| Conversation summary and memory | LLM prompts summarize the conversation into memories and thoughts | Code: stores a short template summary for both residents | Code, CPU | < 0.1 ms |
+| Reflection trigger | Code: triggers when accumulated importance is high | Code: runs once per resident after 21:30 | Code, CPU | < 0.01 ms |
+| Reflections | LLM prompts generate questions, insights and evidence | MiniLM finds the most representative memories of the day and extracts key topics. Optional nightly LLM insight with `LLM_REFLECTIONS=1` (off by default) | Non-LLM AI, CPU; optional insight on GPU LLM or CPU small LLM | ~10–30 ms; ~5–6 s for optional LLM insight |
+| Player interview | LLM prompt with the persona and memories | GPU LLM answers using the four most relevant memories; submitted directly without waiting in the background queue | GPU LLM | ~3–6 s |
+| Player whisper | LLM prompt turns the whisper into an inner thought | Code: stores the whisper directly as an important memory and updates known news | Code, CPU | < 0.1 ms |
 
-### Tasks offloaded from the LLM
-Daily plans, hourly plans and task decomposition, location choice, importance scoring, embeddings, reaction decisions, small talk, most news-chat wording, reflections, and the escalate decision. The LLM is kept only for the daily intent line, some news conversations, optional nightly insights, and player interviews.
+## Tasks taken off the LLM
+Tinyville no longer asks an LLM to write daily or hourly plans, decompose tasks, choose locations, score or store memories, decide whether to react, write small talk, summarize conversations or relationships, or produce default reflections. Resident schedules are now more predictable and less varied than the original's, and small talk repeats more often. Interviews and selected news conversations still use the main LLM.
+
+## LLM roles in the previous and current Tinyville
+
+These figures count the requests each version generated over 24 sim-hours with an instant stub and the same seed (42), before queue limits discarded any. The previous Tinyville used for "before" is commit 31e1f67. Calls are per sim-hour.
+
+| Previous Tinyville role | Share before (25 agents) | Before: 12 agents | After: 12 agents | Before: 25 agents | After: 25 agents | Replacement | Quality lost | Decision |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Daily planning | 5.2% | 0.75 | 0.25 (batched intents) | 1.50 | 0.42 (batched intents) | Persona schedule templates, plus one short LLM intent per resident | Less day-to-day variation | Mostly offloaded |
+| Conversations, including small talk | 88.6% | 8.25 | 0.08 | 25.33 | 0.17 | MiniLM line bank, template news lines, affinity matrix and escalation scorer | Small talk is less original; some news still gets LLM dialogue | Mostly offloaded |
+| Reflections | 6.1% | 0.71 | 0 | 1.75 | 0 | MiniLM central memories and keyword extraction | Less personal, written insight | Offloaded; LLM optional |
+| Interviews | Player-driven | On demand | On demand | On demand | On demand | None | None | Kept on GPU LLM |
+| Escalate decision | Not a separate LLM role | 0 | 0 | 0 | 0 | Logistic-regression scorer | None compared with before | No LLM |
+| **Total** | **100%** | **9.71** | **0.33** | **28.58** | **0.58** | | | **96.6% fewer (12), 98.0% fewer (25)** |
+
+The live Jetson run of the previous version completed 68 calls in about 8 sim-hours with 25 agents at speed 2 (8.5 per sim-hour), including 65 conversations, and its queue stayed near 24. That completed rate was limited by the GPU; the previous version generated more requests than it could serve.
 
 ## LLM budget
 The Jetson GPU answers about one call every 6 s per slot. With 2 slots (`-np 2`) that is about 20 calls per real minute.
@@ -45,12 +70,14 @@ The Jetson GPU answers about one call every 6 s per slot. With 2 slots (`-np 2`)
 | 2× (default) | 30 | ~10 |
 | 5× | 12 | ~4 |
 
-Demand after the redesign (measured with real llama.cpp on the box):
+Demand after the redesign (instant stub, 24 sim-hours, same measurement as the table above):
 
-| Town | Intent batches per sim-day | News chats sent to the LLM per sim-day | Calls per sim-hour | Headroom at 5× (4 per sim-hour) |
+| Town | Intent batches per sim-day | News chats sent to the LLM per sim-day | Calls per sim-hour | Utilization at 5× (4 calls per sim-hour) |
 | --- | --- | --- | --- | --- |
-| 12 residents | 3 (12 ÷ 5) | ~1–3 | ~0.2–0.3 | ~15× |
-| 25 residents | 5 (25 ÷ 5) | ~2–5 | ~0.3–0.4 | ~10× |
+| 12 residents | 3 | ~2 | 0.33 | ~8% |
+| 25 residents | 5 | ~4 | 0.58 | ~15% |
+
+A news conversation lasts 12 sim-minutes (12 s at 1×, 6 s at 2×, 2.4 s at 5×). If the LLM reply arrives after the conversation ends, it is discarded and the template dialogue remains; the news itself still spreads.
 
 Before the redesign, the live Jetson made 68 calls in about 8 sim-hours at 25 agents and speed 2 (~8.5 per sim-hour), and the queue stayed at ~24.
 
@@ -65,7 +92,7 @@ A second `llama-server` runs Qwen3-0.6B Q4_K_M on the CPU only (`-ngl 0`, 2 thre
 
 | Job | Default (`CPU_LLM=off`) | `CPU_LLM=on` |
 | --- | --- | --- |
-| Interview / whisper reply | GPU Qwen3-1.7B | GPU Qwen3-1.7B |
+| Interview reply | GPU Qwen3-1.7B | GPU Qwen3-1.7B |
 | News conversation | GPU Qwen3-1.7B | GPU Qwen3-1.7B |
 | Daily intent batch | GPU Qwen3-1.7B | CPU Qwen3-0.6B |
 | Nightly reflection insight (optional) | GPU Qwen3-1.7B | CPU Qwen3-0.6B |
@@ -74,8 +101,8 @@ A second `llama-server` runs Qwen3-0.6B Q4_K_M on the CPU only (`-ngl 0`, 2 thre
 ## Information diffusion (2 sim-days, LLM off, average over 7 seeds)
 | Town | Valentine's party | Sam's mayoral run |
 | --- | --- | --- |
-| 12 residents (story cast) | 50% | 42% |
-| 25 residents (Full Smallville) | 54% | 30% |
+| 12 residents (story cast) | 51% | 48% |
+| 25 residents (Full Smallville) | 71% | 46% |
 | Paper (25 agents) | 52% | 32% |
 
 Before tuning, news was always passed on and both stories reached 100%.
@@ -83,7 +110,7 @@ Before tuning, news was always passed on and both stories reached 100%.
 ## Performance (box, CPU)
 - Sim tick: 0.20 ms per sim-minute at 12 residents, 0.68 ms at 25.
 - Process CPU while the sim runs: about 2% of one core with the background ticker.
-- Memory after 2 sim-days: ~106 MB RSS at 12, ~141 MB at 25. A 7-day soak stays bounded.
+- Memory after 2 sim-days: ~108 MB at both 12 and 25 residents, and ~113 MB after 7 sim-days at 25 (Python process only, excluding llama.cpp).
 - The browser gets compact state (`/api/state?compact=1`) and interpolates sprite movement between updates. Speech bubbles show template lines instantly.
 
 ## Local LLM stack
@@ -104,3 +131,26 @@ PORT=8093 LLAMA_URL=http://127.0.0.1:8092 python3 app/server.py
 
 ## Licence & credits
 Licensed under **Apache-2.0** (see `LICENSE` and `NOTICE`). Derived from [joonspk-research/generative_agents](https://github.com/joonspk-research/generative_agents) (Park et al., 2023). Smallville pixel-art credits: PixyMoon (background), LimeZu (interiors/furniture), ぴぽ / pipohi (characters).
+
+## Configuration
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DEFAULT_AGENTS` | `12` | Starting population; `25` for Full Smallville |
+| `DEFAULT_SPEED` | `2` | Sim-minutes per real second |
+| `PORT` | `8093` | Web server port |
+| `LLAMA_PARALLEL`, `LLM_WORKERS` | `2` | Parallel slots and workers for the main model |
+| `LLM_CTX` | `4096` | Main model context size |
+| `LLAMA_THREADS` | `4` | Main model CPU threads |
+| `LLM_INTENT_BATCH` | `5` | Residents per daily-intent call (maximum 6) |
+| `LLM_QUEUE_MAX` | `8` | Maximum queued jobs per model |
+| `LLM_CAP_INTENT`, `LLM_CAP_CONV`, `LLM_CAP_REFLECT` | `5`, `3`, `1` | Maximum queued jobs of each type |
+| `LLM_CONV_PER_MIN`, `LLM_REFLECT_PER_MIN` | `8`, `2` | Real-time rate limits |
+| `LLM_CONV_PER_AGENT_DAY`, `LLM_CONV_PER_PAIR_DAY` | `2`, `1` | Daily caps on LLM conversations |
+| `LLM_CONVERSATIONS` | `1` | Set to `0` to disable LLM conversation rewrites |
+| `LLM_REFLECTIONS` | `0` | Set to `1` for optional nightly LLM reflections |
+| `CHAT_COOLDOWN_MIN` | `50` | Sim-minutes before the same pair talks again |
+| `NEWS_SHARE_PROB`, `MAYOR_SHARE_PROB` | `0.06`, `0.02` | Chance of sharing each news item in an encounter |
+| `MEMORY_MAX_NODES` | `120` | Memories kept per resident |
+| `CPU_LLM` | `off` | Enable the optional second model on the CPU |
+| `CPU_LLM_MODEL_PATH` | `/app/models/cpu/Qwen3-0.6B-Q4_K_M.gguf` | Mounted CPU model file |
+| `CPU_LLM_THREADS` | `2` | CPU model threads |
