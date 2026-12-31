@@ -1,0 +1,34 @@
+# Tinyville changelog
+
+[Back to README](../README.md)
+
+**From Stanford's Smallville to Tinyville v0.1**
+- Runs fully on the Jetson. The cloud models are replaced by Qwen3-1.7B on llama.cpp (GPU) and MiniLM ONNX embeddings (CPU).
+- Model output is forced into valid JSON, and the model's "thinking" is switched off.
+- Pathfinding, perception, importance scoring and task breakdown run in code rather than through the LLM.
+- A priority queue sends LLM work in the background, so the town never waits for the model.
+- Has a live pixel-art web UI, plus whisper and interview endpoints.
+
+**v0.1 to v0.2 (LLM budget redesign)**
+- A live Jetson test of v0.1 with 25 residents showed a problem: conversations took about 95% of LLM calls, the queue sat around 24 jobs, and only 2 of 25 residents got LLM plans.
+- Each task now has its LLM role reviewed. Most moved to code or non-LLM AI (see the tables below), which cut LLM calls per sim-hour by about 97–98%.
+- Daily plans now come from persona schedules. The LLM only writes short daily intents, batched 5 residents per call.
+- Small talk is now chosen from a bank of lines by MiniLM. A small logistic-regression scorer decides whether a conversation that shares news is worth an LLM rewrite. Relationships are tracked in an affinity matrix.
+- Reflections now come from MiniLM clustering plus topic extraction. The LLM version is optional.
+- The queue is bounded at 8 jobs, with budgets per job type, and stale jobs are dropped. Interviews skip the queue.
+- Fixed a bug: activity text and location now come from the same schedule entry.
+- The default town is now the 12-resident story cast, and 25 is kept as "Full Smallville".
+- Memory stays bounded (120 memories per resident, a capped embedding cache). The state payload is more compact, and the client interpolates movement.
+
+**v0.2 to v0.3 (adaptive LLM budget and smooth conversations)**
+- A live Jetson test of v0.2 was smooth but barely used the GPU: about 0.3 LLM calls per sim-hour, and almost every conversation used template lines. Some LLM news conversations also arrived after the chat had ended and were discarded.
+- An adaptive budget now targets 45% of measured LLM capacity, computed from recent call latency, the number of parallel slots and the simulation speed. News comes first, followed by first meetings and close relationships; ordinary small talk also uses spare capacity.
+- Template dialogue is the fallback when the GPU is busy or the budget is used up. The budget throttles itself, so the queue stays bounded with 25 residents at 5×.
+- Nightly LLM reflections now run automatically when the GPU is idle and there is budget left.
+- When two residents are walking towards each other, the LLM may prepare their small talk before they meet.
+- While a pair waits for the LLM, it shows an opening line and then a typing bubble. Each generated line plays for 2.5 real seconds at any simulation speed. After 15 real seconds without a reply, the pair falls back to template lines and then moves on. The simulation itself never waits, and interviews remain top priority.
+- The small-talk prompt asks for direct speech instead of narration, and longer speech bubbles wrap onto two lines.
+- `/health` reports LLM conversations shown and discarded, average wait, and the budget target versus actual use.
+
+**v0.3 to v0.3.1**
+- Nightly reflections now compute their MiniLM embeddings in a background worker, removing the tick-time spike at 21:30. The optional second CPU LLM was removed; MiniLM ONNX embeddings remain. With spare LLM budget, pairs that have met repeatedly can get more LLM-written conversations, and generated dialogue is cleaned of stray JSON punctuation.
