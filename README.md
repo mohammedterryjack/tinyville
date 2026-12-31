@@ -2,6 +2,27 @@
 
 Stanford's **Generative Agents (Smallville)** (Park et al., UIST '23, [arXiv 2304.03442](https://arxiv.org/abs/2304.03442)) adapted to run **100% locally on an NVIDIA Jetson Orin Nano (8 GB, 15W)** with no cloud APIs.
 
+## Summary of changes
+
+**From Stanford's Smallville to Tinyville v0.1**
+- Runs fully on the Jetson. The cloud models are replaced by Qwen3-1.7B on llama.cpp (GPU) and MiniLM ONNX embeddings (CPU).
+- Model output is forced into valid JSON, and the model's "thinking" is switched off.
+- Pathfinding, perception, importance scoring and task breakdown run in code rather than through the LLM.
+- A priority queue sends LLM work in the background, so the town never waits for the model.
+- Has a live pixel-art web UI, plus whisper and interview endpoints.
+
+**v0.1 to v0.2 (LLM budget redesign)**
+- A live Jetson test of v0.1 with 25 residents showed a problem: conversations took about 95% of LLM calls, the queue sat around 24 jobs, and only 2 of 25 residents got LLM plans.
+- Each task now has its LLM role reviewed. Most moved to code or non-LLM AI (see the tables below), which cut LLM calls per sim-hour by about 97–98%.
+- Daily plans now come from persona schedules. The LLM only writes short daily intents, batched 5 residents per call.
+- Small talk is now chosen from a bank of lines by MiniLM. A small logistic-regression scorer decides whether a conversation that shares news is worth an LLM rewrite. Relationships are tracked in an affinity matrix.
+- Reflections now come from MiniLM clustering plus topic extraction. The LLM version is optional.
+- The queue is bounded at 8 jobs, with budgets per job type, and stale jobs are dropped. Interviews skip the queue.
+- Fixed a bug: activity text and location now come from the same schedule entry.
+- An optional second small LLM can run on the CPU (`CPU_LLM=on`, Qwen3-0.6B). It is off by default.
+- The default town is now the 12-resident story cast, and 25 is kept as "Full Smallville".
+- Memory stays bounded (120 memories per resident, a capped embedding cache). The state payload is more compact, and the client interpolates movement.
+
 ## Town size
 - **Default: 12 residents** (`DEFAULT_AGENTS=12`). The 12 are the story cast:
   - Valentine's party: Isabella Rodriguez, Maria Lopez, Klaus Mueller, Ayesha Khan, Hailey Johnson.
