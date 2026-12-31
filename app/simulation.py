@@ -771,6 +771,16 @@ class TinyvilleSimulation:
             if ag and ag.active_conv_id == conv.conv_id:
                 ag.chat_partner = None
                 ag.active_conv_id = None
+                if conv.realtime:
+                    # Real-time chats can end between ticks (or while paused).
+                    # Apply the current schedule and resume the interrupted route now.
+                    self._apply_block(ag, self._day(), self._mod())
+                    if not ag.path and ag.target_tile and ag.tile != ag.target_tile:
+                        ag.path = self.maze.find_path(ag.tile, ag.target_tile)
+                        if ag.path and ag.path[0] == ag.tile:
+                            ag.path.pop(0)
+                        ag.arrived = not ag.path
+                        ag.last_repath_min = self.sim_min
                 self._refresh_label(ag)
         del self.conversations[conv.conv_id]
 
@@ -1784,6 +1794,12 @@ class TinyvilleSimulation:
         )
         if ok:
             self.intent_batches += 1
+            if self.llm_adaptive:
+                routed = getattr(self.llm, "_pick_readonly", None)
+                on_cpu = callable(routed) and getattr(self.llm, "cpu", None) is not None and routed("daily_intent") is getattr(self.llm, "cpu", None)
+                if not on_cpu:
+                    self._refresh_budget()
+                    self._budget_tokens = max(-2.0, self._budget_tokens - 1.0)
             for ag in batch:
                 ag.intent_requested_day = day_idx
 
