@@ -762,6 +762,10 @@ class TinyvilleSimulation:
     def _finish_conversation(self, conv: ActiveConversation) -> None:
         if self.conversations.get(conv.conv_id) is not conv:
             return
+        if conv.prefetched:
+            for key, pf in list(self.prefetches.items()):
+                if pf.conv_id == conv.conv_id:
+                    del self.prefetches[key]
         for pname in conv.participants:
             ag = self.agents.get(pname)
             if ag and ag.active_conv_id == conv.conv_id:
@@ -774,6 +778,10 @@ class TinyvilleSimulation:
         if self.conversations.get(conv.conv_id) is not conv or conv.llm_state != "queued":
             return
         now = time.monotonic()
+        if conv.prefetched:
+            for key, pf in list(self.prefetches.items()):
+                if pf.conv_id == conv.conv_id:
+                    del self.prefetches[key]
         conv.llm_state = "dropped"
         conv.play_at = now
         m = self.llm_conv_stats
@@ -810,8 +818,8 @@ class TinyvilleSimulation:
             dt = min(1.0, now - last)
             last = now
             with self._lock:
-                # Real-time deadlines also apply while the simulation is paused.
-                if (self.paused or self.speed <= 0) and self.conversations:
+                # Real-time deadlines apply whether the simulation is paused or running.
+                if self.conversations or self.prefetches:
                     self._update_realtime_paused()
                 if self.paused or self.speed <= 0:
                     continue
@@ -848,6 +856,7 @@ class TinyvilleSimulation:
             self.conv_counts = {"template_smalltalk": 0, "template_news": 0, "llm_news": 0, "llm_smalltalk": 0, "llm_dropped": 0}
             self.llm_conv_stats = self._new_llm_conv_stats()
             self.prefetches.clear()
+            self._pending_reflections = []
             self._budget_tokens = 1.0
             self._budget_t = time.monotonic()
             self._budget_target_integral = 0.0
@@ -1056,6 +1065,9 @@ class TinyvilleSimulation:
                     self._maybe_prefetch(day_idx)
                 self._check_encounters(mod, day_idx)
 
+            if self.sim_min % 3 == 1 and self.__dict__.get("_pending_reflections"):
+                self._drain_reflections(day_idx)
+
             # 6. Drop stale LLM jobs
             if self.llm.enabled and self.sim_min % 2 == 0:
                 self.llm.sweep_stale()
@@ -1261,7 +1273,7 @@ class TinyvilleSimulation:
             if self._adopt_prefetch(a, b, conv):
                 if news:
                     self.escalation_stats["escalated"] += 1
-            elif self._want_llm_conversation(a, b, day_idx, bool(news)):
+            elif self._want_llm_conversation(a, b, day_idx, bool(news), first_meeting=(rel == "new")):
                 if news:
                     self.escalation_stats["escalated"] += 1
                 self._enqueue_conversation(a, b, conv, day_idx)
@@ -1294,7 +1306,29 @@ class TinyvilleSimulation:
             return False
         return True
 
-    def _want_llm_conversation(self, a: Agent, b: Agent, day_idx: int, news: bool) -> bool:
+    def _has_nearby_priority(self, a: Agent, b: Agent, my_priority: int) -> bool:
+        """True if another nearby pair that can chat now has a more important conversation."""
+        if my_priority == 0:
+            return False
+        free = [self.agents[n] for n in self.agent_order
+                if self.agents[n] is not a and self.agents[n] is not b
+                and self.agents[n].chat_partner is None and not self.agents[n].asleep]
+        for i in range(len(free)):
+            x = free[i]
+            for j in range(i + 1, len(free)):
+                y = free[j]
+                d = abs(x.tile[0] - y.tile[0]) + abs(x.tile[1] - y.tile[1])
+                if d > 6:
+                    continue
+                last = x.pair_last_chat.get(y.name)
+                if last is not None and self.sim_min - last < self.chat_cooldown:
+                    continue
+                pr = self._conv_priority(False, y.name not in x.met, self.relationships.get(x.name, y.name))
+                if pr < my_priority:
+                    return True
+        return False
+
+    def _want_llm_conversation(self, a: Agent, b: Agent, day_idx: int, news: bool, first_meeting: bool = False) -> bool:
         """Adaptive choice: use the LLM when it has a free slot and budget remains."""
         if not (self.llm_conv_enabled and self.llm.enabled and self.llm.check_health()):
             return False
@@ -1305,9 +1339,26 @@ class TinyvilleSimulation:
             return False
         # Only start a live LLM conversation if the model can begin it promptly,
         # so the reply lands well inside the real-time timeout.
-        if not self._gpu_has_free_slot():
+        load, slots = self._llm_load()
+        interviewing = any(getattr(c, "_interviews_active", 0) > 0 for c in (
+            getattr(self.llm, "gpu", self.llm),))
+        if load >= slots or interviewing:
             self.budget_stats["template_busy"] += 1
             return False
+        if self.llm_adaptive:
+            pr = self._conv_priority(news, first_meeting, self.relationships.get(a.name, b.name))
+            if news:
+                # News may go slightly into debt, but not run away with the budget.
+                self._refresh_budget()
+                if self._budget_tokens >= 0.0:
+                    self._budget_tokens -= 1.0
+                    return True
+                self.budget_stats["template_budget"] += 1
+                return False
+            # Keep the last bit of budget for a nearby pair with a more important chat.
+            if self._budget_available() and self._budget_tokens < 1.75 and self._has_nearby_priority(a, b, pr):
+                self.budget_stats["template_priority"] = self.budget_stats.get("template_priority", 0) + 1
+                return False
         if not self._take_budget():
             self.budget_stats["template_budget"] += 1
             return False
@@ -1345,13 +1396,20 @@ class TinyvilleSimulation:
                 f"Write exactly 2 short spoken lines: {first.first_name}, then {second.first_name}. "
                 f"Each under 12 words, natural, no speaker names."
             )
-        rel = "friends" if self.relationships.get(first.name, second.name) >= 0.35 else "acquaintances"
+        if second.name not in first.met:
+            rel = "meeting for the first time"
+        elif self.relationships.get(first.name, second.name) >= 0.35:
+            rel = "friends"
+        else:
+            rel = "acquaintances"
         a_act = first.block.activity if first.block else first.current_activity
+        topics = ("work", "food", "the weather", "weekend plans", "a hobby", "local news", "music", "their day")
+        topic = topics[(self.sim_min // 3 + len(first.name) + len(second.name)) % len(topics)]
         return (
-            f"Friendly small talk at {place or 'Smallville'} between {first.first_name} ({first.role}) "
-            f"and {second.first_name} ({second.role}), who are {rel}. {first.first_name} is {a_act}.\n"
-            f"Write exactly 2 short spoken lines: {first.first_name}, then {second.first_name}. "
-            f"Each under 12 words, natural, no speaker names."
+            f"{first.first_name} ({first.role}) is {a_act} at {place or 'Smallville'}. "
+            f"{second.first_name} ({second.role}) stops to chat; they are {rel}. Talk about {topic}.\n"
+            f"Write what each person says out loud to the other. Line 1: {first.first_name} asks {second.first_name} a casual question. "
+            f"Line 2: {second.first_name} answers using \"I\" or \"you\". Only direct speech, each under 12 words, no narration, no speaker labels."
         )
 
     @staticmethod
@@ -1629,7 +1687,6 @@ class TinyvilleSimulation:
         if not compatible or pf.state == "failed":
             self.prefetches.pop(pf.pair, None)
             self.budget_stats["prefetch_wasted"] += 1
-            self._refund_budget()
             return False
         now = time.monotonic()
         conv.prefetched = True
@@ -1658,7 +1715,6 @@ class TinyvilleSimulation:
             ):
                 self.prefetches.pop(key, None)
                 self.budget_stats["prefetch_wasted"] += 1
-                self._refund_budget()
 
     # ------------------------------------------------------------------ daily intents (batched LLM)
     def _maybe_request_intents(self, day_idx: int, mod: int) -> None:
@@ -1732,6 +1788,25 @@ class TinyvilleSimulation:
                 ag.intent_requested_day = day_idx
 
     # ------------------------------------------------------------------ reflection (code)
+    def _drain_reflections(self, day_idx: int) -> None:
+        pending = self.__dict__.setdefault("_pending_reflections", [])
+        if not pending:
+            return
+        pending[:] = [p for p in pending if p[1] == day_idx and self.agents.get(p[0].name) is p[0]]
+        if not pending or not self.llm.enabled:
+            return
+        if not self._gpu_idle() or not self._budget_available():
+            return
+        if any(c.realtime and c.llm_state == "queued" for c in self.conversations.values()):
+            return
+        if not self.llm.check_health():
+            return
+        ag, day, bits = pending[0]
+        if self._enqueue_reflection(ag, day, bits):
+            pending.pop(0)
+            self._take_budget()
+            self.budget_stats["reflect_llm"] += 1
+
     def _reflect(self, ag: Agent, day_idx: int) -> None:
         today = [n for n in ag.memory.nodes if n.created_min > self.sim_min - 16 * 60 and n.kind != "thought"]
         if len(today) < 2:
@@ -1753,13 +1828,15 @@ class TinyvilleSimulation:
         if self.llm_reflections == "auto":
             # Only spend GPU time on nightly reflections while it is otherwise idle and
             # the adaptive budget has room; conversations keep priority.
-            if not self.llm_adaptive or not self._gpu_idle() or not self._budget_available():
-                return
-            if any(c.realtime and c.llm_state == "queued" for c in self.conversations.values()):
-                return
-        if self.llm.check_health() and (self.llm_reflections != "auto" or self._take_budget()):
-            self.budget_stats["reflect_llm"] += 1
-            self._enqueue_reflection(ag, day_idx, bits)
+            if self.llm_adaptive:
+                pending = self.__dict__.setdefault("_pending_reflections", [])
+                if len(pending) < len(self.agent_order):
+                    pending.append((ag, day_idx, bits))
+                self._drain_reflections(day_idx)
+            return
+        if self.llm.check_health():
+            if self._enqueue_reflection(ag, day_idx, bits):
+                self.budget_stats["reflect_llm"] += 1
 
     def _enqueue_reflection(self, ag: Agent, day_idx: int, bits: List[str]) -> None:
         user = (
@@ -1772,7 +1849,7 @@ class TinyvilleSimulation:
                 with self._lock:
                     ag.memory.add(str(res["insight"]).strip()[:180], "thought", self.sim_min, importance=7)
 
-        self.llm.enqueue(
+        return bool(self.llm.enqueue(
             priority=3,
             job_key=f"reflect:{ag.name}:{day_idx}",
             job_type="reflection",
@@ -1782,8 +1859,8 @@ class TinyvilleSimulation:
             schema=REFLECTION_SCHEMA,
             max_tokens=60,
             callback=on_done,
-            stale=lambda: self._day() != day_idx,
-        )
+            stale=lambda: self._day() != day_idx or self.agents.get(ag.name) is not ag,
+        ))
 
     # ------------------------------------------------------------------ player actions
     def whisper(self, agent_name: str, text: str) -> Dict[str, Any]:

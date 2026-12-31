@@ -170,7 +170,7 @@ class LocalLLMClient:
         # Per-type real-time rate limits (calls/minute). 0 disables the limit.
         self.buckets: Dict[str, _Bucket] = {
             "conversation": _Bucket(float(os.environ.get("LLM_CONV_PER_MIN", "0")), 3),
-            "reflection": _Bucket(float(os.environ.get("LLM_REFLECT_PER_MIN", "2")), 1),
+            "reflection": _Bucket(float(os.environ.get("LLM_REFLECT_PER_MIN", "6")), 1),
         }
 
         self._lock = threading.Lock()
@@ -256,8 +256,16 @@ class LocalLLMClient:
         with self._lock:
             return self.latency_ewma_s
 
-    def _note_latency(self, dt: float) -> None:
+    def _note_latency(self, dt: float, job_type: str = "") -> None:
         with self._lock:
+            # Daily-intent batches are much longer than conversations. Once the
+            # model has written a conversation, base capacity on conversations.
+            if job_type == "conversation":
+                if not getattr(self, "_conv_latency_seen", False):
+                    self.latency_samples = 0
+                    self._conv_latency_seen = True
+            elif getattr(self, "_conv_latency_seen", False):
+                return
             if self.latency_samples == 0:
                 self.latency_ewma_s = dt
             else:
@@ -493,7 +501,7 @@ class LocalLLMClient:
             except Exception:
                 pass
             finally:
-                self._note_latency(time.monotonic() - t_job)
+                self._note_latency(time.monotonic() - t_job, job.job_type)
                 with self._lock:
                     self._pending_keys.discard(job.job_key)
                     self._running -= 1
