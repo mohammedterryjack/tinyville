@@ -1,15 +1,11 @@
-"""Non-LLM AI for Tinyville social behaviour.
+"""Non-LLM AI and social helpers for Tinyville.
 
-Everything here runs on the CPU with the small MiniLM embedding model or pure code:
-  * LineBank: a bank of small-talk lines retrieved by MiniLM embedding similarity to
-    the encounter context, then slot-filled ({other}, {place}, {activity}) - a
-    retrieval + slot-filled grammar instead of an LLM call.
-  * Relationships: an affinity matrix updated in code after every conversation;
-    affinity selects the tone (warm / neutral / new) of retrieved lines.
-  * EscalationScorer: a tiny logistic regression over hand-checkable features that
-    decides whether a news conversation is worth an LLM rewrite.
-  * reflect_code: embedding-based selection of the most central salient memories
-    plus keyword topics (KeyBERT-style) for nightly reflections.
+Everything here runs on the CPU with MiniLM embeddings or pure code:
+  * LineBank: fallback small-talk lines retrieved by MiniLM similarity + slot filling.
+  * Relationships: affinity matrix in [-1, 1] plus qualitative relationship notes from LLM chats.
+  * EscalationScorer: lightweight scorer for prioritizing LLM budget.
+  * keywords / central_memories: reflection memory selection that prefers substantive memories
+    over generic small-talk summaries.
 """
 from __future__ import annotations
 
@@ -112,43 +108,73 @@ def fill_slots(line: str, **slots: str) -> str:
     return line
 
 
+REL_DELTA_MAP = {
+    "warmer": 0.08,
+    "neutral": 0.02,
+    "cooler": -0.04,
+}
+
+
 class Relationships:
-    """Affinity matrix in [-1, 1], updated in code."""
+    """Affinity matrix in [-1, 1] plus qualitative relationship notes from LLM chats."""
 
     def __init__(self) -> None:
         self.aff: Dict[Tuple[str, str], float] = {}
         self.counts: Dict[Tuple[str, str], int] = {}
+        self.notes: Dict[Tuple[str, str], str] = {}
 
     @staticmethod
     def _key(a: str, b: str) -> Tuple[str, str]:
         return (a, b) if a < b else (b, a)
 
-    def seed(self, a: str, b: str, value: float) -> None:
-        self.aff[self._key(a, b)] = value
+    def seed(self, a: str, b: str, value: float, note: str = "") -> None:
+        k = self._key(a, b)
+        self.aff[k] = value
+        if note:
+            self.notes[k] = note[:90]
 
     def get(self, a: str, b: str) -> float:
         return self.aff.get(self._key(a, b), 0.0)
+
+    def get_note(self, a: str, b: str) -> str:
+        return self.notes.get(self._key(a, b), "")
 
     def bump(self, a: str, b: str, delta: float) -> None:
         k = self._key(a, b)
         self.counts[k] = self.counts.get(k, 0) + 1
         self.aff[k] = max(-1.0, min(1.0, self.aff.get(k, 0.0) + delta))
 
+    def update_from_llm(self, a: str, b: str, rel_delta: str = "neutral", note: str = "") -> None:
+        delta = REL_DELTA_MAP.get(str(rel_delta).strip().lower(), 0.02)
+        self.bump(a, b, delta)
+        clean = str(note or "").strip().rstrip(".")[:90]
+        if clean:
+            self.notes[self._key(a, b)] = clean
+
     def tone(self, a: str, b: str, met_before: bool) -> str:
         if not met_before and self.counts.get(self._key(a, b), 0) == 0:
             return "new"
         return "warm" if self.get(a, b) >= 0.35 else "familiar"
 
-    def size(self) -> int:
-        return len(self.aff)
+    def top_for(self, name: str, limit: int = 5) -> List[Dict[str, object]]:
+        out = []
+        for (a, b), val in self.aff.items():
+            if a == name or b == name:
+                other = b if a == name else a
+                out.append({
+                    "name": other,
+                    "affinity": round(val, 2),
+                    "chats": self.counts.get((a, b), 0),
+                    "note": self.notes.get((a, b), ""),
+                })
+        out.sort(key=lambda x: (x["affinity"], x["chats"]), reverse=True)
+        return out[:limit]
 
 
 class EscalationScorer:
-    """Tiny logistic regression deciding whether a conversation is worth an LLM rewrite.
+    """Tiny logistic regression deciding whether a conversation should escalate to the LLM.
 
     Features: [news_shared, first_meeting, affinity, both_idle, hour_is_social].
-    Weights are fixed (hand-fitted so that news-bearing conversations score high and
-    small talk scores low); no training data or LLM is needed at runtime.
     """
 
     WEIGHTS = (3.2, 0.3, 0.4, 0.2, 0.1)
@@ -178,15 +204,18 @@ def keywords(texts: Sequence[str], embedder: LocalEmbedder, top_k: int = 3) -> L
 
 
 def central_memories(nodes: Sequence, top_k: int = 2) -> List:
-    """Pick memories closest to the centroid of the day's memory embeddings, weighted by importance."""
+    """Pick salient memories for reflection, down-weighting generic small-talk placeholders."""
     if not nodes:
         return []
-    mat = np.stack([n.embedding for n in nodes])
+    substantive = [n for n in nodes if "made small talk" not in n.description.lower()]
+    pool = substantive if len(substantive) >= top_k else list(nodes)
+    mat = np.stack([n.embedding for n in pool])
     centroid = mat.mean(axis=0)
     norm = float(np.linalg.norm(centroid)) or 1.0
     centroid = centroid / norm
     scored = []
-    for n in nodes:
-        scored.append((float(np.dot(centroid, n.embedding)) + 0.05 * n.importance, n))
+    for n in pool:
+        generic_pen = -0.35 if "made small talk" in n.description.lower() else 0.0
+        scored.append((float(np.dot(centroid, n.embedding)) + 0.08 * n.importance + generic_pen, n))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [n for _, n in scored[:top_k]]

@@ -1,19 +1,20 @@
-"""Local llama.cpp client with grammar-constrained JSON and a bounded, priority-aware async queue.
+"""Bounded async client for local llama.cpp OpenAI-compatible server.
 
-Designed for Qwen3-1.7B Q4_K_M on Jetson Orin Nano 8GB (llama-server CUDA).
-Disables Qwen3 thinking tokens, enables prompt prefix caching, and never blocks
-the simulation loop.
+v0.4 adds Oakwood-style grammar-constrained structured outputs (dynamic strict JSON
+schemas with enumerated valid sectors/arenas, plus compact whitespace-free GBNF
+grammars) so choice-type roles (destination choice, decide_to_talk, daily plan
+revisions, RSVP/replan, batched poignancy) run fast and reliably on Qwen3-1.7B.
 
-Queue rules (v0.2 LLM budget redesign):
-  * lower priority number = served first:
-      0 interview (player, synchronous, never queued)
-      1 daily intent (batched, several agents per call)
-      2 info-spreading conversation
-      3 nightly reflection (off by default)
-  * bounded depth (LLM_QUEUE_MAX, default 8) and per-type caps
-  * stale jobs are dropped before they run (e.g. a conversation that already ended,
-    an intent for a past day) and counted
-  * optional per-type token bucket so one type cannot monopolise the slots
+Design rules:
+  * The simulation loop NEVER blocks on LLM calls (except explicit user interviews).
+  * Queue stays bounded (LLM_QUEUE_MAX, default 8) with strict priorities:
+      0: interview (sync)
+      1: conversation (dialogue + summary + emergent news/RSVP/replan/rel_note)
+      2: decide_to_talk (compact GBNF choice)
+      3: daily_intent / destination (batched constrained plan & destination choice)
+      4: poignancy / reflection (idle background enrichment)
+  * Shared system prompt prefix + cache_prompt=True for llama.cpp KV-cache reuse.
+  * Robust JSON parsing that strips <think> blocks and markdown fences.
 """
 from __future__ import annotations
 
@@ -23,31 +24,30 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-try:
-    import json_repair  # type: ignore
-except Exception:
-    json_repair = None
+THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+FENCE_RE = re.compile(r"```(?:json)?s*(.*?)s*```", re.DOTALL | re.IGNORECASE)
 
-
-# Stable shared system prefix: identical for every call type so llama.cpp's
-# prompt cache / slot prefix reuse hits on every request.
+# Shared prefix for llama.cpp prompt-cache reuse across every background call.
 SYSTEM_PREFIX = "You are the narrator of Smallville, a small town. Reply with one compact JSON object only."
 
+# Legacy/static schemas kept for backward compatibility and fallback.
 INTENT_SCHEMA = {
     "type": "object",
     "properties": {
         "intents": {
             "type": "array",
+            "items": {"type": "string"},
             "minItems": 1,
             "maxItems": 6,
-            "items": {"type": "string", "maxLength": 90},
         }
     },
     "required": ["intents"],
+    "additionalProperties": False,
 }
 
 CONVERSATION_SCHEMA = {
@@ -55,49 +55,199 @@ CONVERSATION_SCHEMA = {
     "properties": {
         "turns": {
             "type": "array",
+            "items": {"type": "string"},
             "minItems": 2,
             "maxItems": 2,
-            "items": {"type": "string", "maxLength": 90},
-        }
+        },
+        "summary": {"type": "string"},
+        "mentions_party": {"type": "boolean"},
+        "mentions_mayor": {"type": "boolean"},
+        "rsvp": {"type": "string", "enum": ["none", "attend", "decline", "maybe"]},
+        "replan_sector": {"type": "string"},
+        "rel_delta": {"type": "string", "enum": ["warmer", "neutral", "cooler"]},
+        "rel_note": {"type": "string"},
+        "poignancy": {"type": "integer", "minimum": 1, "maximum": 10},
     },
-    "required": ["turns"],
+    "required": [
+        "turns", "summary", "mentions_party", "mentions_mayor",
+        "rsvp", "replan_sector", "rel_delta", "rel_note", "poignancy",
+    ],
+    "additionalProperties": False,
+}
+
+DECIDE_TO_TALK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "talk": {"type": "boolean"},
+        "topic": {"type": "string", "enum": ["none", "party", "mayor", "memory", "smalltalk"]},
+    },
+    "required": ["talk", "topic"],
+    "additionalProperties": False,
 }
 
 REFLECTION_SCHEMA = {
     "type": "object",
-    "properties": {"insight": {"type": "string", "maxLength": 140}},
+    "properties": {"insight": {"type": "string"}},
     "required": ["insight"],
+    "additionalProperties": False,
 }
 
 INTERVIEW_SCHEMA = {
     "type": "object",
-    "properties": {"reply": {"type": "string", "maxLength": 220}},
+    "properties": {"reply": {"type": "string"}},
     "required": ["reply"],
+    "additionalProperties": False,
 }
 
-# Kept for backwards compatibility with older imports/tests.
 DAILY_PLAN_SCHEMA = INTENT_SCHEMA
 
 
+def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
+    """Dynamic strict JSON schema for a conversation with constrained replan_sector enum."""
+    sector_enum = ["stay"] + list(dict.fromkeys(valid_sectors))
+    return {
+        "type": "object",
+        "properties": {
+            "turns": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 2,
+                "maxItems": 2,
+            },
+            "summary": {"type": "string"},
+            "mentions_party": {"type": "boolean"},
+            "mentions_mayor": {"type": "boolean"},
+            "rsvp": {"type": "string", "enum": ["none", "attend", "decline", "maybe"]},
+            "replan_sector": {"type": "string", "enum": sector_enum},
+            "rel_delta": {"type": "string", "enum": ["warmer", "neutral", "cooler"]},
+            "rel_note": {"type": "string"},
+            "poignancy": {"type": "integer", "minimum": 1, "maximum": 10},
+        },
+        "required": [
+            "turns", "summary", "mentions_party", "mentions_mayor",
+            "rsvp", "replan_sector", "rel_delta", "rel_note", "poignancy",
+        ],
+        "additionalProperties": False,
+    }
+
+
+def decide_to_talk_grammar() -> str:
+    """Whitespace-free GBNF grammar for decide_to_talk (~14-16 output tokens, Oakwood pattern)."""
+    return (
+        'root ::= "{\"talk\":" bool ",\"topic\":\"" topic "\"}"\n'
+        'bool ::= "true" | "false"\n'
+        'topic ::= "none" | "party" | "mayor" | "memory" | "smalltalk"\n'
+    )
+
+
+def destination_batch_schema(
+    agents: Sequence[str],
+    valid_sectors: Sequence[str],
+    valid_arenas: Sequence[str],
+) -> Dict[str, Any]:
+    """Dynamic strict JSON schema for batched multi-agent destination choice."""
+    n = max(1, len(agents))
+    sector_enum = list(dict.fromkeys(valid_sectors)) or ["@home", "Hobbs Cafe"]
+    arena_enum = list(dict.fromkeys(valid_arenas)) or ["any"]
+    return {
+        "type": "object",
+        "properties": {
+            "choices": {
+                "type": "array",
+                "minItems": n,
+                "maxItems": n,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {"type": "string", "enum": list(agents)},
+                        "sector": {"type": "string", "enum": sector_enum},
+                        "arena": {"type": "string", "enum": arena_enum},
+                        "activity": {"type": "string"},
+                    },
+                    "required": ["agent", "sector", "arena", "activity"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["choices"],
+        "additionalProperties": False,
+    }
+
+
+def daily_plan_batch_schema(n: int, valid_sectors: Sequence[str]) -> Dict[str, Any]:
+    """Dynamic strict JSON schema for morning daily_intent + wake_hour + schedule override."""
+    k = max(1, min(6, n))
+    sector_enum = ["none"] + list(dict.fromkeys(valid_sectors))
+    return {
+        "type": "object",
+        "properties": {
+            "plans": {
+                "type": "array",
+                "minItems": k,
+                "maxItems": k,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "intent": {"type": "string"},
+                        "wake_hour": {"type": "integer", "enum": [6, 7, 8, 9]},
+                        "override_hour": {"type": "integer", "enum": [0, 9, 11, 13, 15, 17, 19]},
+                        "override_sector": {"type": "string", "enum": sector_enum},
+                        "override_activity": {"type": "string"},
+                        "party_rsvp": {"type": "string", "enum": ["none", "attend", "decline"]},
+                    },
+                    "required": [
+                        "intent", "wake_hour", "override_hour",
+                        "override_sector", "override_activity", "party_rsvp",
+                    ],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["plans"],
+        "additionalProperties": False,
+    }
+
+
+def poignancy_batch_schema(ids: Sequence[int]) -> Dict[str, Any]:
+    """Dynamic strict JSON schema for batched non-routine memory poignancy scoring."""
+    uniq = list(dict.fromkeys(int(x) for x in ids))
+    n = max(1, len(uniq))
+    return {
+        "type": "object",
+        "properties": {
+            "scores": {
+                "type": "array",
+                "minItems": n,
+                "maxItems": n,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer", "enum": uniq},
+                        "score": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]},
+                    },
+                    "required": ["id", "score"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["scores"],
+        "additionalProperties": False,
+    }
+
+
 def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
-    text = raw.strip()
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    if text.startswith("```"):
-        text = re.sub(r"^\`\`\`[a-zA-Z]*\n?", "", text)
-        text = re.sub(r"\n?\`\`\`$", "", text).strip()
+    if not raw:
+        return None
+    text = THINK_RE.sub("", raw).strip()
+    m = FENCE_RE.search(text)
+    if m:
+        text = m.group(1).strip()
     try:
         obj = json.loads(text)
         if isinstance(obj, dict):
             return obj
     except Exception:
         pass
-    if json_repair is not None:
-        try:
-            obj = json_repair.loads(text)
-            if isinstance(obj, dict):
-                return obj
-        except Exception:
-            pass
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
@@ -125,6 +275,7 @@ class _LLMJob:
     stale: Optional[Callable[[], bool]] = field(compare=False, default=None)
     on_drop: Optional[Callable[[str], None]] = field(compare=False, default=None)
     enqueued_at: float = field(compare=False, default=0.0)
+    grammar: Optional[str] = field(compare=False, default=None)
 
 
 class _Bucket:
@@ -163,8 +314,11 @@ class LocalLLMClient:
         self.timeout_s = float(os.environ.get("LLM_TIMEOUT_S", "45"))
         self.queue_max = int(os.environ.get("LLM_QUEUE_MAX", "8"))
         self.type_caps: Dict[str, int] = {
-            "daily_intent": int(os.environ.get("LLM_CAP_INTENT", "5")),
             "conversation": int(os.environ.get("LLM_CAP_CONV", "4")),
+            "decide_to_talk": int(os.environ.get("LLM_CAP_DECIDE", "3")),
+            "daily_intent": int(os.environ.get("LLM_CAP_INTENT", "5")),
+            "destination": int(os.environ.get("LLM_CAP_DEST", "2")),
+            "poignancy": int(os.environ.get("LLM_CAP_POIGNANCY", "1")),
             "reflection": int(os.environ.get("LLM_CAP_REFLECT", "1")),
         }
         # Per-type real-time rate limits (calls/minute). 0 disables the limit.
@@ -197,7 +351,13 @@ class LocalLLMClient:
         self.total_completion_tokens = 0
         self.cached_prompt_tokens = 0
         self.calls_by_type: Dict[str, int] = {
-            "daily_intent": 0, "conversation": 0, "reflection": 0, "interview": 0,
+            "daily_intent": 0,
+            "conversation": 0,
+            "decide_to_talk": 0,
+            "destination": 0,
+            "poignancy": 0,
+            "reflection": 0,
+            "interview": 0,
         }
         self.latency_by_type: Dict[str, float] = {}
         self.completion_tokens_by_type: Dict[str, int] = {}
@@ -258,8 +418,6 @@ class LocalLLMClient:
 
     def _note_latency(self, dt: float, job_type: str = "") -> None:
         with self._lock:
-            # Daily-intent batches are much longer than conversations. Once the
-            # model has written a conversation, base capacity on conversations.
             if job_type == "conversation":
                 if not getattr(self, "_conv_latency_seen", False):
                     self.latency_samples = 0
@@ -316,6 +474,7 @@ class LocalLLMClient:
         callback: Callable[[Optional[Dict[str, Any]]], None],
         stale: Optional[Callable[[], bool]] = None,
         on_drop: Optional[Callable[[str], None]] = None,
+        grammar: Optional[str] = None,
     ) -> bool:
         if not self.enabled:
             return False
@@ -329,7 +488,6 @@ class LocalLLMClient:
             if cap is not None and sum(1 for j in self._pq if j.job_type == job_type) >= cap:
                 reason = "type_cap"
             elif len(self._pq) >= self.queue_max:
-                # A higher-priority job may evict the lowest-priority queued job.
                 worst = max(self._pq, key=lambda j: (j.priority, j.seq))
                 if worst.priority > priority:
                     evicted = worst
@@ -363,6 +521,7 @@ class LocalLLMClient:
                         stale=stale,
                         on_drop=on_drop,
                         enqueued_at=time.monotonic(),
+                        grammar=grammar,
                     ),
                 )
                 self.max_queue_depth = max(self.max_queue_depth, len(self._pq))
@@ -383,12 +542,11 @@ class LocalLLMClient:
         schema: Dict[str, Any],
         max_tokens: int = 120,
         temperature: float = 0.7,
+        grammar: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        args = (job_type, system_prompt, user_prompt, schema_name, schema, max_tokens, temperature)
+        args = (job_type, system_prompt, user_prompt, schema_name, schema, max_tokens, temperature, grammar)
         if job_type != "interview":
             return self._call_sync(*args)
-        # Send interviews immediately and stop background workers from taking
-        # the next free slot until the interview has finished.
         with self._cond:
             self._interviews_active += 1
         try:
@@ -407,60 +565,80 @@ class LocalLLMClient:
         schema: Dict[str, Any],
         max_tokens: int = 120,
         temperature: float = 0.7,
+        grammar: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         if not self.enabled:
             return None
         if not self.check_health():
             return None
-        payload = {
+        payload: Dict[str, Any] = {
             "model": self.model_name,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt + " /no_think"},
+                {"role": "user", "content": user_prompt},
             ],
             "temperature": temperature,
             "max_tokens": max_tokens,
             "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
-            "response_format": {
+        }
+        if grammar:
+            # Custom GBNF only (Oakwood pattern: avoid optional-whitespace schema bloat).
+            payload["grammar"] = grammar
+        else:
+            payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": schema_name, "strict": True, "schema": schema},
-            },
-        }
-        t0 = time.time()
+            }
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.perf_counter()
         try:
-            req = urllib.request.Request(
-                f"{self.base_url}/v1/chat/completions",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
-            dt = time.time() - t0
-            raw = body["choices"][0]["message"]["content"]
-            usage = body.get("usage") or {}
-            parsed = parse_json_robust(raw)
-            with self._lock:
-                self.total_calls += 1
-                self.calls_by_type[job_type] = self.calls_by_type.get(job_type, 0) + 1
-                self.total_latency_s += dt
-                self.latency_by_type[job_type] = self.latency_by_type.get(job_type, 0.0) + dt
-                pt = int(usage.get("prompt_tokens", 0))
-                ct = int(usage.get("completion_tokens", 0))
-                self.total_prompt_tokens += pt
-                self.total_completion_tokens += ct
-                self.completion_tokens_by_type[job_type] = self.completion_tokens_by_type.get(job_type, 0) + ct
-                self.cached_prompt_tokens += int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
-                if parsed is not None:
-                    self.valid_json_calls += 1
-                else:
-                    self.failed_calls += 1
-            return parsed
         except Exception:
+            dt = time.perf_counter() - t0
             with self._lock:
                 self.total_calls += 1
                 self.failed_calls += 1
+                self.total_latency_s += dt
+                self.calls_by_type[job_type] = self.calls_by_type.get(job_type, 0) + 1
+                self.latency_by_type[job_type] = self.latency_by_type.get(job_type, 0.0) + dt
             return None
+
+        dt = time.perf_counter() - t0
+        usage = body.get("usage") or {}
+        prompt_tok = int(usage.get("prompt_tokens", 0) or 0)
+        comp_tok = int(usage.get("completion_tokens", 0) or 0)
+        cached_tok = int(
+            (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+            or (body.get("timings") or {}).get("cache_n", 0)
+            or 0
+        )
+        content = ""
+        choices = body.get("choices") or []
+        if choices:
+            content = ((choices[0].get("message") or {}).get("content")) or ""
+        parsed = parse_json_robust(content)
+        with self._lock:
+            self.total_calls += 1
+            self.total_latency_s += dt
+            self.total_prompt_tokens += prompt_tok
+            self.total_completion_tokens += comp_tok
+            self.cached_prompt_tokens += cached_tok
+            self.calls_by_type[job_type] = self.calls_by_type.get(job_type, 0) + 1
+            self.latency_by_type[job_type] = self.latency_by_type.get(job_type, 0.0) + dt
+            self.completion_tokens_by_type[job_type] = self.completion_tokens_by_type.get(job_type, 0) + comp_tok
+            if parsed is not None:
+                self.valid_json_calls += 1
+            else:
+                self.failed_calls += 1
+        return parsed
 
     def _worker_loop(self) -> None:
         while True:
@@ -469,53 +647,65 @@ class LocalLLMClient:
                     self._cond.wait(timeout=0.5)
                 if self._stop:
                     return
-                job = heapq.heappop(self._pq)
-                self._running += 1
-            if job.stale is not None:
-                try:
-                    is_stale = job.stale()
-                except Exception:
-                    is_stale = False
-                if is_stale:
-                    with self._lock:
-                        self._drop_locked(job, "stale")
-                    if job.on_drop:
-                        try:
-                            job.on_drop("stale")
-                        except Exception:
-                            pass
-                    with self._cond:
-                        self._running -= 1
+                if not self._pq or self._interviews_active > 0:
                     continue
-            t_job = time.monotonic()
+                job = heapq.heappop(self._pq)
+                self._pending_keys.discard(job.job_key)
+                if job.stale is not None:
+                    try:
+                        if job.stale():
+                            self.dropped["stale"] += 1
+                            stale_drop = True
+                        else:
+                            stale_drop = False
+                    except Exception:
+                        stale_drop = False
+                    if stale_drop:
+                        if job.on_drop:
+                            try:
+                                job.on_drop("stale")
+                            except Exception:
+                                pass
+                        continue
+                self._running += 1
+            t0 = time.perf_counter()
             try:
+                call_kw = {"grammar": job.grammar} if job.grammar else {}
                 res = self.call_sync(
-                    job_type=job.job_type,
-                    system_prompt=job.system_prompt,
-                    user_prompt=job.user_prompt,
-                    schema_name=job.schema_name,
-                    schema=job.schema,
-                    max_tokens=job.max_tokens,
+                    job.job_type,
+                    job.system_prompt,
+                    job.user_prompt,
+                    job.schema_name,
+                    job.schema,
+                    job.max_tokens,
+                    **call_kw,
                 )
+            except Exception:
+                res = None
+            finally:
+                dt = time.perf_counter() - t0
+                if res is not None:
+                    self._note_latency(dt, job.job_type)
+                with self._cond:
+                    self._running -= 1
+                    self._cond.notify_all()
+            try:
                 job.callback(res)
             except Exception:
                 pass
-            finally:
-                self._note_latency(time.monotonic() - t_job, job.job_type)
-                with self._lock:
-                    self._pending_keys.discard(job.job_key)
-                    self._running -= 1
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
-            avg_lat = (self.total_latency_s / self.total_calls) if self.total_calls else 0.0
-            valid_rate = (self.valid_json_calls / self.total_calls) if self.total_calls else 1.0
-            by_type_latency = {
-                k: round(self.latency_by_type.get(k, 0.0) / v, 2) for k, v in self.calls_by_type.items() if v
-            }
+            avg_lat = self.total_latency_s / self.total_calls if self.total_calls else 0.0
+            valid_rate = self.valid_json_calls / self.total_calls if self.total_calls else 1.0
             queued_by_type: Dict[str, int] = {}
             for j in self._pq:
                 queued_by_type[j.job_type] = queued_by_type.get(j.job_type, 0) + 1
+            avg_by_type = {
+                k: round(self.latency_by_type[k] / self.calls_by_type[k], 2)
+                for k in self.calls_by_type
+                if self.calls_by_type.get(k) and k in self.latency_by_type
+            }
             return {
                 "enabled": self.enabled,
                 "healthy": self.healthy,
@@ -529,9 +719,9 @@ class LocalLLMClient:
                 "total_calls": self.total_calls,
                 "valid_json_calls": self.valid_json_calls,
                 "failed_calls": self.failed_calls,
-                "valid_json_rate": round(valid_rate, 4),
+                "valid_json_rate": round(valid_rate, 3),
                 "avg_latency_s": round(avg_lat, 2),
-                "avg_latency_by_type_s": by_type_latency,
+                "avg_latency_by_type_s": avg_by_type,
                 "prompt_tokens": self.total_prompt_tokens,
                 "cached_prompt_tokens": self.cached_prompt_tokens,
                 "completion_tokens": self.total_completion_tokens,
@@ -542,5 +732,4 @@ class LocalLLMClient:
 
 
 def build_llm() -> LocalLLMClient:
-    """The single main model, Qwen3-1.7B."""
     return LocalLLMClient()

@@ -66,7 +66,7 @@ class TestMultiDaySimulation(unittest.TestCase):
     def test_two_day_run_spreads_information_without_crash(self):
         llm = LocalLLMClient(enabled=False)
         emb = LocalEmbedder("/nonexistent-fallback")
-        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=7)
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=7, legacy_diffusion=True)
 
         initial_spread = {s["id"]: s["count"] for s in sim.spread_metrics()}
         self.assertEqual(initial_spread["valentines_party"], 1)
@@ -324,7 +324,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.3.1")
+            self.assertEqual(h["version"], "0.4")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_budget"):
                 self.assertIn(key, h)
@@ -506,6 +506,7 @@ class TestBudgetAndCast(unittest.TestCase):
             party, mayor = [], []
             for seed in (42, 7, 99, 5, 11):
                 sim = self._sim(n, seed=seed)
+                sim.legacy_diffusion = True
                 sim.step_sim(2 * 24 * 60)
                 sp = {x["id"]: x["count"] for x in sim.spread_metrics()}
                 party.append(100 * sp["valentines_party"] / n)
@@ -539,7 +540,8 @@ class TestBudgetAndCast(unittest.TestCase):
         self.assertLessEqual(max(depths), stub.queue_max)
         self.assertEqual(min(fresh), 1.0)
         self.assertEqual(sim.plan_metrics()["activity_location_mismatches"], 0)
-        # News is shared in code, so finish the 2-day run instantly and check diffusion.
+        # Legacy comparison mode checks code-level diffusion after the latency soak.
+        sim.legacy_diffusion = True
         sim.step_sim(max(0, 2 * 24 * 60 - sim.sim_min))
         sp = {x["id"]: x["count"] for x in sim.spread_metrics()}
         self.assertGreater(sp["valentines_party"], 1)
@@ -561,3 +563,249 @@ class TestBudgetAndCast(unittest.TestCase):
         self.assertLessEqual(late["memory_nodes"], 25 * 400)
         self.assertLessEqual(late["embed_cache"], 2048)
         self.assertLess(late["memory_nodes"], early["memory_nodes"] * 3 + 100)
+
+
+class _SyncStubLLM(LocalLLMClient):
+    """Synchronous stub LLM for deterministic v0.4 unit tests."""
+
+    def __init__(self, handler):
+        super().__init__(enabled=True, workers=1)
+        self.stop()
+        self.healthy = True
+        self._handler = handler
+        self.seen = []
+
+    def check_health(self, force=False):
+        return True
+
+    def enqueue(self, priority, job_key, job_type, system_prompt, user_prompt, schema_name, schema, max_tokens, callback, stale=None, on_drop=None, grammar=None):
+        self.seen.append({
+            "priority": priority,
+            "job_type": job_type,
+            "user_prompt": user_prompt,
+            "schema_name": schema_name,
+            "schema": schema,
+            "grammar": grammar,
+        })
+        self.total_calls += 1
+        self.valid_json_calls += 1
+        self.calls_by_type[job_type] = self.calls_by_type.get(job_type, 0) + 1
+        self.latency_by_type[job_type] = self.latency_by_type.get(job_type, 0.0) + 0.5
+        res = self._handler(job_type, user_prompt, schema, grammar)
+        callback(res)
+        return True
+
+
+class TestV04FaithfulRoles(unittest.TestCase):
+    def test_v04_hobbs_salience_bug_fixed(self):
+        hobbs = score_importance("Isabella Rodriguez and Sam Moore made small talk at Hobbs Cafe.", "chat")
+        other = score_importance("Isabella Rodriguez and Sam Moore made small talk at Oak Hill College.", "chat")
+        party = score_importance("Isabella invited Maria to her Valentine's Day party!", "chat")
+        self.assertEqual(hobbs, other)
+        self.assertLessEqual(hobbs, 6)
+        self.assertGreaterEqual(party, 8)
+
+    def test_v04_template_chats_do_not_spread_news(self):
+        llm = LocalLLMClient(enabled=False)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        self.assertFalse(sim.legacy_diffusion)
+        init_sp = {s["id"]: s["count"] for s in sim.spread_metrics()}
+        sim.step_sim(2160)
+        end_sp = {s["id"]: s["count"] for s in sim.spread_metrics()}
+        self.assertEqual(end_sp["valentines_party"], init_sp["valentines_party"])
+        self.assertEqual(end_sp["mayoral_election"], init_sp["mayoral_election"])
+
+    def test_v04_emergent_diffusion_and_rsvp_decline(self):
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "conversation":
+                return {
+                    "turns": ["Come to my Valentine's Day party at Hobbs Cafe!", "Thanks Isabella, but I have to study and must decline."],
+                    "summary": "Isabella invited Maria to the Valentine's party, and Maria politely declined.",
+                    "mentions_party": True,
+                    "mentions_mayor": False,
+                    "rsvp": "decline",
+                    "replan_sector": "stay",
+                    "rel_delta": "warmer",
+                    "rel_note": "warm invite despite busy schedule",
+                    "poignancy": 8,
+                }
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        isa = sim.agents["Isabella Rodriguez"]
+        maria = sim.agents["Maria Lopez"]
+        sim._start_conversation(isa, maria, day_idx=1, news=[], force_llm=True)
+        self.assertTrue(maria.knows_party)
+        self.assertEqual(maria.party_rsvp, "decline")
+        self.assertFalse(maria.attending_party)
+        self.assertFalse(any(b.source == "invite" for b in maria.daily_plan))
+        sp = {s["id"]: s for s in sim.spread_metrics()}["valentines_party"]
+        self.assertEqual(sp["count"], 2)
+        self.assertEqual(sp["attending"], 1)
+        self.assertEqual(sp["declined"], 1)
+
+    def test_v04_conversation_memory_grounding_and_writeback(self):
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "conversation":
+                return {
+                    "turns": ["Did you see the jazz quartet rehearsing at Johnson Park?", "Yes, they sounded wonderful near the fountain!"],
+                    "summary": "Talked about a jazz quartet rehearsing at Johnson Park.",
+                    "mentions_party": False,
+                    "mentions_mayor": False,
+                    "rsvp": "none",
+                    "replan_sector": "Johnson Park",
+                    "rel_delta": "warmer",
+                    "rel_note": "shared love of live jazz",
+                    "poignancy": 7,
+                }
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        a = sim.agents["Maria Lopez"]
+        b = sim.agents["Klaus Mueller"]
+        a.memory.add("Maria wants to tell Klaus Mueller about the jazz quartet rehearsing near the park fountain.", "event", 10, importance=10)
+        sim._start_conversation(a, b, day_idx=0, news=[], force_llm=True)
+
+        conv_calls = [x for x in llm.seen if x["job_type"] == "conversation"]
+        self.assertEqual(len(conv_calls), 1)
+        # Retrieved memory must appear in prompt
+        self.assertIn("jazz quartet", conv_calls[0]["user_prompt"].lower())
+        # Spoken line & summary must be saved into listener's memory and retrievable
+        b_mems = b.memory.retrieve("jazz quartet fountain", sim.sim_min, top_k=3)
+        self.assertTrue(any("jazz quartet" in m.description.lower() for m in b_mems))
+        # Post-conversation replan_sector must update listener's plan
+        self.assertTrue(any(bl.source == "llm_replan" and bl.sector == "Johnson Park" for bl in b.daily_plan))
+
+    def test_v04_constrained_destination_and_plan_override(self):
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "daily_intent":
+                k = schema["properties"]["plans"]["minItems"]
+                return {
+                    "plans": [
+                        {
+                            "intent": "Meet friends at Johnson Park this afternoon",
+                            "wake_hour": 7,
+                            "override_hour": 15,
+                            "override_sector": "Johnson Park",
+                            "override_activity": "sketching by the pond",
+                            "party_rsvp": "none",
+                        }
+                        for _ in range(k)
+                    ]
+                }
+            if jtype == "destination":
+                ags = schema["properties"]["choices"]["items"]["properties"]["agent"]["enum"]
+                return {
+                    "choices": [
+                        {"agent": n, "sector": "The Rose and Crown Pub", "arena": "bar", "activity": "chatting over tea"}
+                        for n in ags
+                    ]
+                }
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        sim._maybe_request_intents(0, 500)
+        ag = sim.agents[sim.agent_order[0]]
+        self.assertTrue(any(b.source == "llm_plan" and b.sector == "Johnson Park" for b in ag.daily_plan))
+        sim._maybe_request_destinations(0, 9 * 60 + 15)
+        self.assertTrue(any(b.source == "llm_dest" and b.sector == "The Rose and Crown Pub" for b in ag.daily_plan))
+
+    def test_v04_decide_to_talk_gbnf_skip_and_accept(self):
+        decisions = iter([{"talk": False, "topic": "none"}, {"talk": True, "topic": "party"}])
+
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "decide_to_talk":
+                self.assertIsNotNone(grammar)
+                self.assertIn("smalltalk", grammar)
+                return next(decisions)
+            if jtype == "conversation":
+                return {
+                    "turns": ["Hey Maria, come to my Valentine's party!", "Count me in!"],
+                    "summary": "Isabella invited Maria to the party and Maria accepted.",
+                    "mentions_party": True,
+                    "mentions_mayor": False,
+                    "rsvp": "attend",
+                    "replan_sector": "stay",
+                    "rel_delta": "warmer",
+                    "rel_note": "excited about party",
+                    "poignancy": 9,
+                }
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        isa = sim.agents["Isabella Rodriguez"]
+        maria = sim.agents["Maria Lopez"]
+        # First decision: talk=False -> no conversation started
+        sim._enqueue_decide_to_talk(isa, maria, day_idx=0)
+        self.assertEqual(len(sim.conversations), 0)
+        self.assertFalse(maria.knows_party)
+        # Second decision: talk=True -> conversation started, Maria learns & attends
+        sim._enqueue_decide_to_talk(isa, maria, day_idx=1)
+        self.assertEqual(len(sim.conversations), 1)
+        self.assertTrue(maria.knows_party)
+        self.assertTrue(maria.attending_party)
+
+    def test_v04_relationship_notes_and_valence(self):
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "conversation":
+                return {
+                    "turns": ["Please keep the noise down!", "Fine, I will leave."],
+                    "summary": "Had a tense exchange over noise.",
+                    "mentions_party": False,
+                    "mentions_mayor": False,
+                    "rsvp": "none",
+                    "replan_sector": "stay",
+                    "rel_delta": "cooler",
+                    "rel_note": "tense argument over noise",
+                    "poignancy": 7,
+                }
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        a = sim.agents["Tom Moreno"]
+        b = sim.agents["Sam Moore"]
+        before = sim.relationships.get(a.name, b.name)
+        sim._start_conversation(a, b, day_idx=0, news=[], force_llm=True)
+        after = sim.relationships.get(a.name, b.name)
+        self.assertLess(after, before)
+        self.assertEqual(sim.relationships.get_note(a.name, b.name), "tense argument over noise")
+        detail = sim.agent_detail(a.name)
+        self.assertTrue(any(r["name"] == b.name and r["note"] == "tense argument over noise" for r in detail["relationships"]))
+
+    def test_v04_health_role_metrics_and_version(self):
+        llm = LocalLLMClient(enabled=False)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=8, llm_client=llm, embedder=emb, seed=3)
+        TinyvilleHandler.sim = sim
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), TinyvilleHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                h = json.loads(r.read().decode())
+                self.assertEqual(h["version"], "0.4")
+                self.assertIn("roles", h["llm"])
+                for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
+                    self.assertIn(role, h["llm"]["roles"])
+                    self.assertIn("fallback_rate", h["llm"]["roles"][role])
+                self.assertFalse(h["llm"]["legacy_diffusion"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()

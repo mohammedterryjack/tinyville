@@ -35,14 +35,13 @@ The GPU writes the personal touches. The CPU keeps the town moving.
 
 | Task | Handled by | How |
 | --- | --- | --- |
-| Daily intents | GPU LLM | Qwen3-1.7B writes a short intent per resident, in batches of five |
-| Conversations | GPU LLM | Writes news conversations and small talk when there's spare capacity, sometimes before two residents meet |
-| Fallback small talk | CPU embeddings | MiniLM picks a matching line from a bank and code fills in names and activities |
+| Conversations & diffusion | GPU LLM (strict JSON) | Retrieves top-3 MiniLM memories per speaker, writes 2 spoken lines + summary memo + relationship note, and detects emergent news & party RSVP/replan |
+| Decide-to-talk | GPU LLM (GBNF grammar) | Compact ~16-token constrained choice on salient encounters (gated by proximity & cooldown) |
+| Daily plans & destinations | GPU LLM (constrained enums) | Morning batches choose wake hour, intent, RSVP and schedule overrides; daytime batches choose next valid sector & arena |
 | Interviews | GPU LLM | Answers your questions using the resident's most relevant memories; takes top priority |
-| Reflections | CPU embeddings + GPU LLM | After 21:30, a background worker picks out the day's key memories; the LLM adds an insight if the GPU has spare time |
-| Schedules and locations | CPU code | Persona schedules decide where each resident goes and what they do |
-| Movement and encounters | CPU code | Cached A* pathfinding and map lookups |
-| Memory, relationships and news | CPU code + embeddings | Keyword scoring, MiniLM memory search and an affinity matrix; whispers are stored directly as memories |
+| Reflections & poignancy | CPU embeddings + GPU LLM | Nightly (21:30) and poignancy-triggered (accumulator ≥ 150) reflections on substantive memories; optional batched LLM poignancy |
+| Fallback small talk | CPU embeddings | MiniLM line bank when the GPU is busy or over budget (never spreads news) |
+| Movement & spatial lookup | CPU code | Cached A* pathfinding, tile picking within arenas, and static emojis |
 
 The LLM aims to use about **45% of its measured capacity**. News comes first, then first meetings and close friends, then other small talk. If the model is busy or takes more than 15 seconds, residents use prepared lines instead. Each generated line stays on screen for 2.5 seconds, and the town itself never pauses.
 
@@ -50,7 +49,21 @@ Compared with the original Stanford version, Tinyville's schedules are more pred
 
 ## Performance
 
-Live on the Jetson Orin Nano: **v0.3.1, 12 residents at 2× speed, 12 real minutes through nightfall**.
+**v0.4 local fidelity & dynamics benchmark (5 seeds, 2 full sim-days, local deterministic stub LLM — live Jetson v0.4 measurements to follow):**
+
+| Metric (5-seed avg, 2 sim-days) | v0.3.1 legacy (LLM off, coin-flip) | v0.4 emergent (local stub LLM) |
+| --- | ---: | ---: |
+| Unique pairs met (12 / 25 residents) | 58.8% / 59.8% | **78.5% / 79.4%** |
+| Pairs never met (12 / 25 residents) | 41.2% / 40.2% | **21.5% / 20.6%** |
+| Day-2 chats repeating Day-1 pairs (12 / 25) | 89.3% / 76.2% | **64.1% / 60.4%** |
+| Share of encounters at Hobbs Cafe (12 / 25) | 36.1% / 42.7% | **29.0% / 41.1%** |
+| Informed residents attending party (12 / 25) | 100.0% / 100.0% (forced flag) | **60.0% / 51.2%** (RSVP decision) |
+| Unthrottled LLM calls / sim-hr (12 / 25) | 0.0 / 0.0 | **7.1 / 27.2** (adaptive budget caps ≤ 25.2 at 2×) |
+| Average / slowest tick on CPU (12 / 25) | 0.1–0.2 ms / 5.6–11.9 ms | **0.1–0.4 ms / 7.5–22.6 ms** |
+
+*Note: v0.3.1 diffusion numbers were driven by probabilistic coin flips (`NEWS_SHARE_PROB=0.06`, `MAYOR_SHARE_PROB=0.02`), not emergent LLM decisions. In v0.4, template chats never spread news; legacy coin-flip mode is off by default (`LEGACY_DIFFUSION=0`).*
+
+Previous live Jetson Orin Nano baseline (**v0.3.1**, 12 residents at 2× speed, 12 real minutes through nightfall):
 
 | Metric | Result |
 | --- | --- |
@@ -186,7 +199,13 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 | `LLM_CONV_TIMEOUT_S` | `15` | Real seconds a pair waits for an LLM reply before using prepared lines |
 | `LLM_CONV_LINE_S` | `2.5` | Real seconds each LLM conversation line is shown |
 | `CHAT_COOLDOWN_MIN` | `50` | Simulated minutes before the same pair talks again |
-| `NEWS_SHARE_PROB`, `MAYOR_SHARE_PROB` | `0.06`, `0.02` | Chance of sharing party news and election news in an encounter |
+| `LLM_DECIDE_TO_TALK` | `1` | Use compact GBNF LLM calls on salient encounters |
+| `LLM_DESTINATIONS` | `1` | Use batched constrained-enum LLM destination choice at plan boundaries |
+| `LLM_POIGNANCY` | `auto` | Batched LLM poignancy for non-routine memories (`auto`, `1`, `0`) |
+| `SCHEDULE_JITTER_MIN` | `15` | Per-day departure jitter (±minutes) for template fallback schedules |
+| `LEGACY_DIFFUSION` | `0` | Off by default; set to `1` only to compare legacy coin-flip news spreading |
+| `LLM_CAP_DECIDE`, `LLM_CAP_DEST`, `LLM_CAP_POIGNANCY` | `3`, `2`, `1` | Queue caps per new v0.4 job type |
+| `NEWS_SHARE_PROB`, `MAYOR_SHARE_PROB` | `0.06`, `0.02` | Legacy comparison only (inactive unless `LEGACY_DIFFUSION=1`) |
 | `MEMORY_MAX_NODES` | `120` | Memories kept per resident |
 
 </details>
@@ -195,6 +214,7 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 
 | Version | Highlights |
 | --- | --- |
+| 0.4 | Faithful LLM roles: memory-grounded chats written to memory, emergent diffusion & RSVP attendance, GBNF decide-to-talk, constrained destination & plan batches, qualitative relationship notes, and unbiased salience |
 | 0.3.1 | Background nightly reflections for smoother nights; cleaner dialogue; removed the spare CPU LLM |
 | 0.3 | Adaptive LLM budget, pre-written conversations and smoother speech bubbles |
 | 0.2 | Most tasks moved off the LLM; default town changed to 12 residents |

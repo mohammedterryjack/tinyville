@@ -32,11 +32,17 @@ from .embeddings import LocalEmbedder
 from .llm import (
     build_llm,
     CONVERSATION_SCHEMA,
+    DECIDE_TO_TALK_SCHEMA,
     INTENT_SCHEMA,
     INTERVIEW_SCHEMA,
     REFLECTION_SCHEMA,
     SYSTEM_PREFIX,
     LocalLLMClient,
+    conversation_schema,
+    daily_plan_batch_schema,
+    decide_to_talk_grammar,
+    destination_batch_schema,
+    poignancy_batch_schema,
 )
 from .maze import Maze, Tile
 from .memory import MemoryStream
@@ -465,6 +471,7 @@ class Agent:
         self.knows_party = "valentine" in blob and "party" in blob
         self.knows_mayor = "sam" in blob and "running" in blob and "mayor" in blob
         self.party_invited_by: Optional[str] = "self" if self.knows_party else None
+        self.party_rsvp: str = "attend" if self.name == "Isabella Rodriguez" else "none"
         self.mayor_heard_from: Optional[str] = "self" if self.knows_mayor else None
 
         self.plan_day: int = -1
@@ -490,29 +497,94 @@ class Agent:
         self.intent_day: int = -1
         self.intent_requested_day: int = -1
         self.reflected_day: int = -1
+        self.midday_reflected_day: int = -1
+        self.dest_routed_blocks: Set[Tuple[int, int]] = set()
 
         self.asleep: bool = False
 
     @property
     def attending_party(self) -> bool:
-        return self.knows_party
+        return self.party_rsvp == "attend"
 
-    def build_schedule(self, day_idx: int, maze: Maze) -> List[PlanBlock]:
+    def build_schedule(
+        self,
+        day_idx: int,
+        maze: Maze,
+        jitter_rng: Optional[random.Random] = None,
+        jitter_min: int = 0,
+    ) -> List[PlanBlock]:
         rows = SCHEDULES.get(self.name, DEFAULT_SCHEDULE)
         blocks: List[PlanBlock] = []
-        for t, sec, act, emo in rows:
+        for idx, (t, sec, act, emo) in enumerate(rows):
+            start_m = _hm(t)
+            if jitter_rng is not None and jitter_min > 0 and idx > 0 and start_m >= 6 * 60 and start_m <= 21 * 60:
+                delta = jitter_rng.randint(-jitter_min, jitter_min)
+                start_m = max(60, min(23 * 60 + 30, start_m + delta))
             sector = self.home_sector if sec == HOME else maze.resolve_sector(sec)
             arena = self.home_arena if sec == HOME else None
-            blocks.append(PlanBlock(_hm(t), sector, act, emo, "template", arena))
-        # Isabella hosts the party on Tuesday evening
+            blocks.append(PlanBlock(start_m, sector, act, emo, "template", arena))
         if day_idx == PARTY_DAY and self.name == "Isabella Rodriguez":
             blocks = [b for b in blocks if not (PARTY_START <= b.start_min < PARTY_END)]
             blocks.append(PlanBlock(PARTY_START, "Hobbs Cafe", "hosting the Valentine's Day party!", "🎉", "invite"))
             blocks.append(PlanBlock(PARTY_END, "Hobbs Cafe", "tidying up after the party", "☕"))
-        elif day_idx == PARTY_DAY and self.knows_party:
+        elif day_idx == PARTY_DAY and self.attending_party:
             blocks = self._insert_party(blocks)
         blocks.sort(key=lambda b: b.start_min)
         return blocks
+
+    def remove_party_from_plan(self) -> None:
+        if self.name == "Isabella Rodriguez":
+            return
+        if any(b.source == "invite" for b in self.daily_plan):
+            self.daily_plan = [b for b in self.daily_plan if b.source != "invite"]
+            self.block_idx = -1
+
+    def apply_wake_hour(self, wake_hour: int) -> None:
+        if wake_hour not in (6, 7, 8, 9) or len(self.daily_plan) < 2:
+            return
+        target_min = wake_hour * 60
+        for b in self.daily_plan:
+            if b.start_min >= 5 * 60 and b.start_min <= 10 * 60 and b.activity != "sleeping":
+                b.start_min = target_min
+                break
+        self.daily_plan.sort(key=lambda b: b.start_min)
+        self.block_idx = -1
+
+    def apply_plan_override(self, hour: int, sector_name: str, activity: str, maze: Maze) -> None:
+        if hour <= 0 or not sector_name or sector_name == "none":
+            return
+        start_m = max(6 * 60, min(21 * 60, hour * 60))
+        end_m = min(22 * 60 + 30, start_m + 120)
+        sector = self.home_sector if sector_name == HOME else maze.resolve_sector(sector_name)
+        arena = self.home_arena if sector_name == HOME else None
+        act = (activity or f"visiting {sector}").strip()[:70]
+        kept = [b for b in self.daily_plan if not (start_m <= b.start_min < end_m and b.source != "invite")]
+        before = [b for b in kept if b.start_min < start_m]
+        resume = before[-1] if before else kept[0]
+        kept.append(PlanBlock(start_m, sector, act, "✨", "llm_plan", arena))
+        if not any(b.start_min == end_m for b in kept):
+            kept.append(PlanBlock(end_m, resume.sector, resume.activity, resume.emoji, resume.source, resume.arena))
+        kept.sort(key=lambda b: b.start_min)
+        self.daily_plan = kept
+        self.block_idx = -1
+
+    def replan_after_chat(self, sector_name: str, activity: str, mod: int, maze: Maze) -> None:
+        if not sector_name or sector_name == "stay":
+            return
+        sector = self.home_sector if sector_name == HOME else maze.resolve_sector(sector_name)
+        arena = self.home_arena if sector_name == HOME else None
+        start_m = max(6 * 60, min(21 * 60 + 30, mod + 2))
+        end_m = min(22 * 60 + 30, start_m + 90)
+        act = (activity or f"heading to {sector}").strip()[:70]
+        kept = [b for b in self.daily_plan if not (start_m <= b.start_min < end_m and b.source != "invite")]
+        before = [b for b in kept if b.start_min < start_m]
+        resume = before[-1] if before else kept[0]
+        kept.append(PlanBlock(start_m, sector, act, "🧭", "llm_replan", arena))
+        if not any(b.start_min == end_m for b in kept):
+            kept.append(PlanBlock(end_m, resume.sector, resume.activity, resume.emoji, resume.source, resume.arena))
+        kept.sort(key=lambda b: b.start_min)
+        self.daily_plan = kept
+        self.block_idx = -1
 
     def _insert_party(self, blocks: List[PlanBlock]) -> List[PlanBlock]:
         if any(b.source == "invite" for b in blocks):
@@ -540,6 +612,7 @@ class TinyvilleSimulation:
         llm_client: Optional[LocalLLMClient] = None,
         embedder: Optional[LocalEmbedder] = None,
         seed: int = 42,
+        legacy_diffusion: Optional[bool] = None,
     ):
         self.data_dir = Path(data_dir)
         self.maze = Maze(self.data_dir / "maze")
@@ -581,8 +654,20 @@ class TinyvilleSimulation:
         self.conv_timeout_s = max(1.0, _env_float("LLM_CONV_TIMEOUT_S", 15.0))
         self.conv_line_s = max(0.5, _env_float("LLM_CONV_LINE_S", 2.5))
         self.chat_cooldown = _env_int("CHAT_COOLDOWN_MIN", 50)
+        if legacy_diffusion is not None:
+            self.legacy_diffusion = bool(legacy_diffusion)
+        else:
+            self.legacy_diffusion = os.environ.get("LEGACY_DIFFUSION", "0") == "1"
         self.news_share_prob = _env_float("NEWS_SHARE_PROB", 0.06)
         self.mayor_share_prob = _env_float("MAYOR_SHARE_PROB", 0.02)
+        self.llm_decide_to_talk = os.environ.get("LLM_DECIDE_TO_TALK", "1") == "1"
+        self.llm_destinations = os.environ.get("LLM_DESTINATIONS", "1") == "1"
+        self.llm_poignancy = os.environ.get("LLM_POIGNANCY", "auto").strip().lower()
+        self.schedule_jitter_min = max(0, min(45, _env_int("SCHEDULE_JITTER_MIN", 15)))
+        self.role_stats: Dict[str, Dict[str, int]] = self._new_role_stats()
+        self._pending_decide_pairs: Set[Tuple[str, str]] = set()
+        self._poignancy_buffer: List[Tuple[str, int, str]] = []
+        self._dest_last_slot: int = -1
 
         self.agents: Dict[str, Agent] = {}
         self.agent_order: List[str] = []
@@ -641,6 +726,15 @@ class TinyvilleSimulation:
             state["jobs"].put(None)
             state["thread"].join(timeout=2.0)
         self.llm.stop()
+
+    @staticmethod
+    def _new_role_stats() -> Dict[str, Dict[str, int]]:
+        roles = ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview")
+        return {r: {"attempted": 0, "completed": 0, "fallbacks": 0} for r in roles}
+
+    def _note_role(self, role: str, field: str, n: int = 1) -> None:
+        st = self.role_stats.setdefault(role, {"attempted": 0, "completed": 0, "fallbacks": 0})
+        st[field] = st.get(field, 0) + n
 
     @staticmethod
     def _new_llm_conv_stats() -> Dict[str, Any]:
@@ -805,6 +899,14 @@ class TinyvilleSimulation:
         m["wait_count"] += 1
         m["timeouts" if reason == "timeout" else "failures"] += 1
         self.conv_counts["llm_dropped"] += 1
+        self._note_role("conversation", "fallbacks")
+        if not self.legacy_diffusion:
+            a = self.agents.get(conv.participants[0])
+            b = self.agents.get(conv.participants[1])
+            if a and b:
+                a.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=b.name)
+                b.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+                self._log_feed("chat", conv.summary, [a.name, b.name])
 
     def _update_conversations(self) -> None:
         now = time.monotonic()
@@ -872,6 +974,10 @@ class TinyvilleSimulation:
             self.llm_conv_stats = self._new_llm_conv_stats()
             self.prefetches.clear()
             self._pending_reflections = []
+            self._pending_decide_pairs.clear()
+            self._poignancy_buffer.clear()
+            self._dest_last_slot = -1
+            self.role_stats = self._new_role_stats()
             if self.__dict__.get("_reflection_work") is not None:
                 self._reflection_work["backlog"].clear()
             self._budget_tokens = 1.0
@@ -881,7 +987,7 @@ class TinyvilleSimulation:
                 self.budget_stats[k] = 0
             for spec in self._select_specs(self.agent_count):
                 ag = Agent(spec, self.maze, self.embedder, self.rng)
-                ag.daily_plan = ag.build_schedule(0, self.maze)
+                ag.daily_plan = ag.build_schedule(0, self.maze, self.rng, self.schedule_jitter_min)
                 ag.plan_day = 0
                 self.agents[ag.name] = ag
                 self.agent_order.append(ag.name)
@@ -1015,7 +1121,7 @@ class TinyvilleSimulation:
             for name in self.agent_order:
                 ag = self.agents[name]
                 if ag.plan_day != day_idx:
-                    ag.daily_plan = ag.build_schedule(day_idx, self.maze)
+                    ag.daily_plan = ag.build_schedule(day_idx, self.maze, self.rng, self.schedule_jitter_min)
                     ag.plan_day = day_idx
                     ag.block_idx = -1
                     ag.block = None
@@ -1064,22 +1170,28 @@ class TinyvilleSimulation:
                     ag.arrived = True
                     self._refresh_label(ag)
 
-            # 3. Daily LLM intents (batched) shortly after the day starts
+            # 3. Daily LLM plans/intents and batched destination choice
             if self.llm.enabled:
                 self._maybe_request_intents(day_idx, mod)
+                if self.llm_destinations and self.sim_min % 15 == 0:
+                    self._maybe_request_destinations(day_idx, mod)
 
-            # 4. Nightly reflection: background worker in live mode,
-            # otherwise one resident per tick for deterministic manual stepping.
+            # 4. Nightly + poignancy-triggered reflection
             self._nightly_reflection_tick(day_idx, mod)
+            if self.llm.enabled and self.sim_min % 20 == 5:
+                self._maybe_midday_reflection(day_idx, mod)
 
             # 5. Encounters (with LLM replies pre-fetched for pairs about to meet)
             if self.sim_min % 3 == 0:
-                if self.llm_prefetch and self.llm_conv_enabled and self.llm.enabled:
+                if self.llm_prefetch and self.llm_conv_enabled and self.llm.enabled and self.legacy_diffusion:
                     self._maybe_prefetch(day_idx)
                 self._check_encounters(mod, day_idx)
 
-            if self.sim_min % 3 == 1 and self.__dict__.get("_pending_reflections"):
-                self._drain_reflections(day_idx)
+            if self.sim_min % 3 == 1:
+                if self.__dict__.get("_pending_reflections"):
+                    self._drain_reflections(day_idx)
+                elif self.llm.enabled and self.llm_poignancy != "0":
+                    self._maybe_request_poignancy()
 
             # 6. Drop stale LLM jobs
             if self.llm.enabled and self.sim_min % 2 == 0:
@@ -1119,16 +1231,34 @@ class TinyvilleSimulation:
                     same_public = a.current_sector == b.current_sector and a.current_sector in PUBLIC_HUBS
                     if not (same_public and dist <= 14 and not a.path and not b.path):
                         continue
-                # walking past each other: only stop sometimes, unless there is news to share
-                news = self._news_between(a, b)
-                # People don't pass on news every time they meet: each topic is shared
-                # with probability NEWS_SHARE_PROB, tuned so spread lands near the paper's
-                # 52% (party) / 32% (mayor) instead of saturating at 100%.
-                if news:
-                    news = [t for t in news if self.rng.random() < self._share_prob(t, a, b)]
-                if (a.path or b.path) and not news and self.rng.random() > 0.35:
+                if self.legacy_diffusion:
+                    news = self._news_between(a, b)
+                    if news:
+                        news = [t for t in news if self.rng.random() < self._share_prob(t, a, b)]
+                    if (a.path or b.path) and not news and self.rng.random() > 0.35:
+                        continue
+                    self._start_conversation(a, b, day_idx, news)
+                    break
+
+                # v0.4 emergent mode: NO coin-flip news spreading in code.
+                pair = self._pair_key(a, b)
+                if pair in self._pending_decide_pairs:
                     continue
-                self._start_conversation(a, b, day_idx, news)
+                has_potential_news = bool(self._news_between(a, b))
+                first_meeting = b.name not in a.met
+                if (a.path or b.path) and not has_potential_news and self.rng.random() > 0.35:
+                    continue
+                if (
+                    self.llm_decide_to_talk
+                    and self.llm_conv_enabled
+                    and self.llm.enabled
+                    and (has_potential_news or first_meeting)
+                    and self._gpu_has_free_slot()
+                    and self._budget_available()
+                ):
+                    if self._enqueue_decide_to_talk(a, b, day_idx):
+                        break
+                self._start_conversation(a, b, day_idx, [])
                 break
 
     def _share_prob(self, topic: str, a: Agent, b: Agent) -> float:
@@ -1218,8 +1348,94 @@ class TinyvilleSimulation:
             turns.append({"speaker": hearer.name, "text": reply})
         return turns[:4], "; ".join(bits) + "."
 
-    def _start_conversation(self, a: Agent, b: Agent, day_idx: int, news: List[str]) -> None:
-        mod_hour = self._mod() // 60
+    def _enqueue_decide_to_talk(self, a: Agent, b: Agent, day_idx: int) -> bool:
+        """Compact GBNF choice: should this pair stop to talk, and about what?"""
+        pair = self._pair_key(a, b)
+        self._pending_decide_pairs.add(pair)
+        self._note_role("decide_to_talk", "attempted")
+        place = a.current_sector or "Smallville"
+        a_act = a.block.activity if a.block else a.current_activity
+        b_act = b.block.activity if b.block else b.current_activity
+        a_mems = a.memory.retrieve(f"{b.name} {place} party mayor", self.sim_min, top_k=2)
+        b_mems = b.memory.retrieve(f"{a.name} {place} party mayor", self.sim_min, top_k=2)
+        rel_note = self.relationships.get_note(a.name, b.name)
+        rel_str = f" Note: {rel_note}." if rel_note else ""
+        a_mem_s = "; ".join(m.description[:75] for m in a_mems)
+        b_mem_s = "; ".join(m.description[:75] for m in b_mems)
+        user = (
+            f"{a.first_name} ({a.role}, {a_act}) sees {b.first_name} ({b.role}, {b_act}) at {place}.{rel_str}\n"
+            f"{a.first_name} remembers: {a_mem_s or 'nothing special'}.\n"
+            f"{b.first_name} remembers: {b_mem_s or 'nothing special'}.\n"
+            f"Should they stop to talk? Pick topic from none, party, mayor, memory, smalltalk."
+        )
+        enqueued_min = self.sim_min
+
+        def on_done(res: Optional[Dict[str, Any]]) -> None:
+            with self._lock:
+                self._pending_decide_pairs.discard(pair)
+                if self.agents.get(a.name) is not a or self.agents.get(b.name) is not b:
+                    return
+                if a.chat_partner is not None or b.chat_partner is not None or a.asleep or b.asleep:
+                    return
+                if not res or "talk" not in res:
+                    self._note_role("decide_to_talk", "fallbacks")
+                    self._start_conversation(a, b, day_idx, [])
+                    return
+                self._note_role("decide_to_talk", "completed")
+                if not bool(res.get("talk")):
+                    a.pair_last_chat[b.name] = self.sim_min - max(0, self.chat_cooldown - 15)
+                    b.pair_last_chat[a.name] = self.sim_min - max(0, self.chat_cooldown - 15)
+                    return
+                topic = str(res.get("topic", "smalltalk")).strip().lower()
+                hint_topics = [topic] if topic in ("party", "mayor") else []
+                self._start_conversation(a, b, day_idx, [], chosen_topic=topic, force_llm=True, hint_topics=hint_topics)
+
+        def on_drop(_reason: str) -> None:
+            with self._lock:
+                self._pending_decide_pairs.discard(pair)
+                self._note_role("decide_to_talk", "fallbacks")
+
+        def is_stale() -> bool:
+            return (
+                self.agents.get(a.name) is not a
+                or self.agents.get(b.name) is not b
+                or a.chat_partner is not None
+                or b.chat_partner is not None
+                or self.sim_min - enqueued_min > 12
+            )
+
+        ok = self.llm.enqueue(
+            priority=2,
+            job_key=f"decide:{pair[0]}:{pair[1]}:{enqueued_min}",
+            job_type="decide_to_talk",
+            system_prompt=SYSTEM_PREFIX,
+            user_prompt=user,
+            schema_name="decide_to_talk",
+            schema=DECIDE_TO_TALK_SCHEMA,
+            max_tokens=20,
+            callback=on_done,
+            stale=is_stale,
+            on_drop=on_drop,
+            grammar=decide_to_talk_grammar(),
+        )
+        if not ok:
+            self._pending_decide_pairs.discard(pair)
+            self._note_role("decide_to_talk", "fallbacks")
+            return False
+        if self.llm_adaptive:
+            self._take_budget()
+        return True
+
+    def _start_conversation(
+        self,
+        a: Agent,
+        b: Agent,
+        day_idx: int,
+        news: List[str],
+        chosen_topic: str = "",
+        force_llm: bool = False,
+        hint_topics: Optional[List[str]] = None,
+    ) -> None:
         cid = self._next_conv_id
         self._next_conv_id += 1
         a.chat_partner, b.chat_partner = b.name, a.name
@@ -1233,13 +1449,14 @@ class TinyvilleSimulation:
             a.facing, b.facing = "left", "right"
 
         rel = self._relationship_line(a, b)
-        if news:
-            turns, summary = self._template_news(a, b, news)
+        effective_news = news if self.legacy_diffusion else []
+        if effective_news:
+            turns, summary = self._template_news(a, b, effective_news)
             kind = "news"
             self.conv_counts["template_news"] += 1
         else:
             turns, summary = self._template_smalltalk(a, b, rel)
-            kind = "smalltalk"
+            kind = "news" if (hint_topics and not self.legacy_diffusion) else "smalltalk"
             self.conv_counts["template_smalltalk"] += 1
 
         conv = ActiveConversation(
@@ -1252,44 +1469,57 @@ class TinyvilleSimulation:
             kind=kind,
             source="template",
             llm_state="none",
-            end_min=self.sim_min + (12 if news else 8),
-            topics=list(news),
+            end_min=self.sim_min + (12 if (effective_news or hint_topics) else 8),
+            topics=list(effective_news or hint_topics or []),
         )
         self.conversations[cid] = conv
         self._refresh_label(a)
         self._refresh_label(b)
 
-        self.relationships.bump(a.name, b.name, 0.08 if news else 0.04)
+        if self.legacy_diffusion:
+            self.relationships.bump(a.name, b.name, 0.08 if effective_news else 0.04)
+            a.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=b.name)
+            b.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+            self._log_feed("chat", summary, [a.name, b.name])
+            if "party" in effective_news:
+                for x, y in ((a, b), (b, a)):
+                    if not x.knows_party:
+                        x.knows_party = True
+                        x.party_invited_by = y.name
+                        x.party_rsvp = "attend"
+                        x.ensure_party_in_plan(day_idx)
+            if "mayor" in effective_news:
+                for x, y in ((a, b), (b, a)):
+                    if not x.knows_mayor:
+                        x.knows_mayor = True
+                        x.mayor_heard_from = y.name
+            if self.llm_conv_enabled and self.llm.enabled:
+                if effective_news:
+                    self.escalation_stats["considered"] += 1
+                if self._adopt_prefetch(a, b, conv):
+                    if effective_news:
+                        self.escalation_stats["escalated"] += 1
+                elif self._want_llm_conversation(a, b, day_idx, bool(effective_news), first_meeting=(rel == "new")):
+                    if effective_news:
+                        self.escalation_stats["escalated"] += 1
+                    self._enqueue_conversation(a, b, conv, day_idx)
+            return
 
-        # Spread news immediately in code (diffusion never waits for the LLM)
-        a.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=b.name)
-        b.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=a.name)
-        self._log_feed("chat", summary, [a.name, b.name])
-        if "party" in news:
-            for x, y in ((a, b), (b, a)):
-                if not x.knows_party:
-                    x.knows_party = True
-                    x.party_invited_by = y.name
-                    x.ensure_party_in_plan(day_idx)
-        if "mayor" in news:
-            for x, y in ((a, b), (b, a)):
-                if not x.knows_mayor:
-                    x.knows_mayor = True
-                    x.mayor_heard_from = y.name
-
-        # v0.3 adaptive budget: when the GPU has a free slot and budget remains, let the
-        # LLM write the conversation (news first, then first meetings, close ties, small talk).
-        # A pre-fetched reply is used when one was prepared for this pair.
+        queued = False
         if self.llm_conv_enabled and self.llm.enabled:
-            if news:
+            potential_news = bool(self._news_between(a, b)) or bool(hint_topics)
+            if potential_news:
                 self.escalation_stats["considered"] += 1
-            if self._adopt_prefetch(a, b, conv):
-                if news:
+            if force_llm or self._want_llm_conversation(a, b, day_idx, potential_news, first_meeting=(rel == "new")):
+                if potential_news:
                     self.escalation_stats["escalated"] += 1
-            elif self._want_llm_conversation(a, b, day_idx, bool(news), first_meeting=(rel == "new")):
-                if news:
-                    self.escalation_stats["escalated"] += 1
-                self._enqueue_conversation(a, b, conv, day_idx)
+                queued = self._enqueue_conversation(a, b, conv, day_idx, chosen_topic=chosen_topic)
+        if not queued:
+            self._note_role("conversation", "fallbacks")
+            self.relationships.bump(a.name, b.name, 0.03)
+            a.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=b.name)
+            b.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+            self._log_feed("chat", summary, [a.name, b.name])
 
     # ------------------------------------------------------------------ LLM conversation choice
     def _pair_key(self, a: Agent, b: Agent) -> Tuple[str, str]:
@@ -1412,30 +1642,50 @@ class TinyvilleSimulation:
             facts.append("I'm running for mayor" if first.name == "Sam Moore" else "Sam Moore is running for mayor")
         return facts
 
+    def _valid_replan_sectors(self) -> List[str]:
+        return [HOME] + list(PUBLIC_HUBS)
+
     def _conversation_prompt(
-        self, first: Agent, second: Agent, kind: str, topics: List[str], day_idx: int, place: str
+        self,
+        first: Agent,
+        second: Agent,
+        kind: str,
+        topics: List[str],
+        day_idx: int,
+        place: str,
+        chosen_topic: str = "",
     ) -> str:
-        if kind == "news":
-            facts = self._news_facts(first, topics, day_idx)
-            return (
-                f"Friendly chat. {first.first_name} tells {second.first_name}: {'; '.join(facts)}.\n"
-                f"Write exactly 2 short spoken lines: {first.first_name}, then {second.first_name}. "
-                f"Each under 12 words, natural, no speaker names."
-            )
+        a_act = first.block.activity if first.block else first.current_activity
+        b_act = second.block.activity if second.block else second.current_activity
+        q_a = f"{second.name} {place} {chosen_topic or ' '.join(topics)} {a_act}"
+        q_b = f"{first.name} {place} {chosen_topic or ' '.join(topics)} {b_act}"
+        mems_a = first.memory.retrieve(q_a, self.sim_min, top_k=3)
+        mems_b = second.memory.retrieve(q_b, self.sim_min, top_k=3)
+        a_mem_txt = "; ".join(m.description[:85] for m in mems_a) or first.currently[:85]
+        b_mem_txt = "; ".join(m.description[:85] for m in mems_b) or second.currently[:85]
+        rel_note = self.relationships.get_note(first.name, second.name)
         if second.name not in first.met:
             rel = "meeting for the first time"
         elif self.relationships.get(first.name, second.name) >= 0.35:
             rel = "friends"
+        elif self.relationships.get(first.name, second.name) < 0:
+            rel = "uneasy acquaintances"
         else:
             rel = "acquaintances"
-        a_act = first.block.activity if first.block else first.current_activity
-        topics = ("work", "food", "the weather", "weekend plans", "a hobby", "local news", "music", "their day")
-        topic = topics[(self.sim_min // 3 + len(first.name) + len(second.name)) % len(topics)]
+        rel_desc = f"{rel} ({rel_note})" if rel_note else rel
+        topic_hint = f" Suggested topic: {chosen_topic}." if chosen_topic and chosen_topic != "none" else ""
+        if self.legacy_diffusion and kind == "news" and topics:
+            facts = self._news_facts(first, topics, day_idx)
+            topic_hint = f" {first.first_name} shares: {'; '.join(facts)}."
         return (
-            f"{first.first_name} ({first.role}) is {a_act} at {place or 'Smallville'}. "
-            f"{second.first_name} ({second.role}) stops to chat; they are {rel}. Talk about {topic}.\n"
-            f"Write what each person says out loud to the other. Line 1: {first.first_name} asks {second.first_name} a casual question. "
-            f"Line 2: {second.first_name} answers using \"I\" or \"you\". Only direct speech, each under 12 words, no narration, no speaker labels."
+            f"{first.first_name} ({first.role}, {a_act}) chats with {second.first_name} ({second.role}, {b_act}) "
+            f"at {place or 'Smallville'}; they are {rel_desc}.{topic_hint}\n"
+            f"{first.first_name}'s memories: {a_mem_txt}\n"
+            f"{second.first_name}'s memories: {b_mem_txt}\n"
+            f"Return JSON: 2 natural spoken lines (under 14 words each, no speaker labels), a 1-sentence summary, "
+            f"mentions_party/mentions_mayor booleans (true ONLY if actually mentioned), rsvp (attend/decline/maybe/none — "
+            f"characters may decline if busy or uninterested), replan_sector ('stay' unless changing plans), "
+            f"rel_delta (warmer/neutral/cooler), short rel_note (under 8 words), and poignancy (1-10)."
         )
 
     @staticmethod
@@ -1496,28 +1746,126 @@ class TinyvilleSimulation:
         m["wait_s"] += max(0.0, waited)
         m["wait_count"] += 1
 
-    def _enqueue_conversation(
-        self, a: Agent, b: Agent, conv: ActiveConversation, day_idx: int, count: bool = True
+    def _apply_llm_conversation_effects(
+        self,
+        conv: ActiveConversation,
+        first: Agent,
+        second: Agent,
+        turns: List[Dict[str, str]],
+        res: Dict[str, Any],
+        day_idx: int,
     ) -> None:
+        self._note_role("conversation", "completed")
+        summary = str(res.get("summary") or "").strip()[:140]
+        if not summary:
+            summary = f"{first.first_name} and {second.first_name} talked at {conv.sector}."
+        conv.summary = summary
+        raw_poig = res.get("poignancy")
+        poig: Optional[int] = None
+        if isinstance(raw_poig, (int, float)) and 1 <= int(raw_poig) <= 10:
+            poig = int(raw_poig)
+
+        mem_entry = (
+            f"{summary} ({first.first_name}: \"{turns[0]['text']}\" / "
+            f"{second.first_name}: \"{turns[1]['text']}\")"
+        )[:260]
+        if not self.legacy_diffusion:
+            n_a = first.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=second.name)
+            n_b = second.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=first.name)
+            self._log_feed("chat", summary, [first.name, second.name])
+            if poig is None and self.llm_poignancy != "0":
+                self._queue_poignancy(first.name, n_a.node_id, mem_entry)
+                self._queue_poignancy(second.name, n_b.node_id, mem_entry)
+        else:
+            first.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=second.name)
+            second.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=first.name)
+
+        rel_delta = str(res.get("rel_delta") or "neutral").strip().lower()
+        rel_note = str(res.get("rel_note") or "").strip()[:90]
+        self.relationships.update_from_llm(first.name, second.name, rel_delta=rel_delta, note=rel_note)
+
+        if self.legacy_diffusion:
+            return
+
+        mentions_party = bool(res.get("mentions_party"))
+        mentions_mayor = bool(res.get("mentions_mayor"))
+        rsvp = str(res.get("rsvp") or "none").strip().lower()
+        if rsvp not in ("none", "attend", "decline", "maybe"):
+            rsvp = "none"
+
+        if mentions_party and (first.knows_party or second.knows_party):
+            conv.kind = "news"
+            if "party" not in conv.topics:
+                conv.topics.append("party")
+            teller = first if first.knows_party else second
+            listener = second if teller is first else first
+            if not listener.knows_party:
+                listener.knows_party = True
+                listener.party_invited_by = teller.name
+            if listener.name != "Isabella Rodriguez":
+                if rsvp == "attend":
+                    listener.party_rsvp = "attend"
+                    listener.ensure_party_in_plan(day_idx)
+                elif rsvp == "decline":
+                    listener.party_rsvp = "decline"
+                    listener.remove_party_from_plan()
+                elif listener.party_rsvp == "none":
+                    listener.party_rsvp = "maybe"
+
+        if mentions_mayor and (first.knows_mayor or second.knows_mayor):
+            conv.kind = "news"
+            if "mayor" not in conv.topics:
+                conv.topics.append("mayor")
+            teller = first if first.knows_mayor else second
+            listener = second if teller is first else first
+            if not listener.knows_mayor:
+                listener.knows_mayor = True
+                listener.mayor_heard_from = teller.name
+
+        replan_sector = str(res.get("replan_sector") or "stay").strip()
+        if replan_sector and replan_sector != "stay" and replan_sector in self._valid_replan_sectors():
+            second.replan_after_chat(replan_sector, summary, self._mod(), self.maze)
+
+    def _enqueue_conversation(
+        self,
+        a: Agent,
+        b: Agent,
+        conv: ActiveConversation,
+        day_idx: int,
+        count: bool = True,
+        chosen_topic: str = "",
+    ) -> bool:
         if conv.kind == "news":
-            first = a if conv.turns and conv.turns[0]["speaker"] == a.name else b
+            if a.knows_party and not b.knows_party:
+                first = a
+            elif b.knows_party and not a.knows_party:
+                first = b
+            elif a.knows_mayor and not b.knows_mayor:
+                first = a
+            elif b.knows_mayor and not a.knows_mayor:
+                first = b
+            else:
+                first = a if conv.turns and conv.turns[0]["speaker"] == a.name else b
         else:
             first = a
         second = b if first is a else a
         conv.llm_kind = conv.kind
-        user = self._conversation_prompt(first, second, conv.kind, conv.topics, day_idx, conv.sector)
+        self._note_role("conversation", "attempted")
+        user = self._conversation_prompt(first, second, conv.kind, conv.topics, day_idx, conv.sector, chosen_topic=chosen_topic)
+        schema = conversation_schema(self._valid_replan_sectors())
 
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             with self._lock:
                 live = self.conversations.get(conv.conv_id)
                 if live is not conv or conv.llm_state != "queued":
-                    return  # reset, timed out, or already resolved
+                    return
                 now = time.monotonic()
                 if now - conv.requested_at >= self.conv_timeout_s:
                     self._fallback_conversation(conv, "timeout")
                     return
                 turns = self._parse_turns(res, first, second)
-                if len(turns) >= 2:
+                if len(turns) >= 2 and isinstance(res, dict):
+                    self._apply_llm_conversation_effects(conv, first, second, turns, res, day_idx)
                     self._show_llm_turns(conv, turns, now, now - conv.requested_at)
                 else:
                     self._fallback_conversation(conv, "failure")
@@ -1533,33 +1881,33 @@ class TinyvilleSimulation:
                 or time.monotonic() - conv.requested_at >= self.conv_timeout_s
             )
 
-        # Set waiting state first: some clients complete the callback immediately.
         conv.realtime = True
         conv.requested_at = time.monotonic()
         conv.line_s = self.conv_line_s
         conv.llm_state = "queued"
 
         ok = self.llm.enqueue(
-            priority=2,
+            priority=1,
             job_key=f"conv:{conv.conv_id}",
             job_type="conversation",
             system_prompt=SYSTEM_PREFIX,
             user_prompt=user,
             schema_name="conversation",
-            schema=CONVERSATION_SCHEMA,
-            max_tokens=72,
+            schema=schema,
+            max_tokens=150,
             callback=on_done,
             stale=is_stale,
             on_drop=on_drop,
         )
         if not ok:
-            # Rejected before entering the queue: just play the template conversation.
             conv.realtime = False
             conv.llm_state = "none"
             if self.llm_adaptive:
                 self._budget_tokens = min(2.0, self._budget_tokens + 1.0)
-        elif count:
+            return False
+        if count:
             self._count_llm_conv(a, b, day_idx)
+        return True
 
     # ------------------------------------------------------------------ prefetch
     def _future_close(self, a: Agent, b: Agent, horizon: int) -> bool:
@@ -1764,52 +2112,90 @@ class TinyvilleSimulation:
         dt = self.current_datetime()
         lines = []
         for k, ag in enumerate(batch, 1):
-            focus = ag.currently.replace(ag.name, "").strip()[:90]
-            known = []
-            if ag.knows_party:
-                known.append("knows about the Valentine's party")
-            if ag.knows_mayor and ag.name != "Sam Moore":
-                known.append("knows Sam is running for mayor")
-            extra = f" ({', '.join(known)})" if known else ""
-            lines.append(f"{k}. {ag.name}, {ag.role}: {focus}{extra}")
+            focus = ag.currently.replace(ag.name, "").strip()[:75]
+            mems = ag.memory.retrieve(f"{ag.name} plans reflections party mayor", self.sim_min, top_k=2)
+            mem_s = "; ".join(m.description[:65] for m in mems)
+            extra = f" | mem: {mem_s}" if mem_s else ""
+            lines.append(f"{k}. {ag.name} ({ag.role}): {focus}{extra}")
+        valid_sectors = [HOME] + list(PUBLIC_HUBS)
         user = (
-            f"Today is {dt.strftime('%A %b %d')}. For each resident, write one short personal intention "
-            f"for today (under 12 words), in the same order.\n" + "\n".join(lines)
+            f"Today is {dt.strftime('%A %b %d')}. For each resident in order, choose wake_hour (6-9), "
+            f"a short personal intent (<12 words), optional schedule override (override_hour 0 for none, or 9/11/13/15/17/19, "
+            f"override_sector from {valid_sectors} or 'none', short override_activity), and party_rsvp (attend/decline/none).\n"
+            + "\n".join(lines)
         )
         names = [ag.name for ag in batch]
+        schema = daily_plan_batch_schema(len(batch), valid_sectors)
+        self._note_role("daily_intent", "attempted")
 
         def on_done(res: Optional[Dict[str, Any]]) -> None:
-            if not res or not isinstance(res.get("intents"), list):
+            if not isinstance(res, dict):
+                with self._lock:
+                    self._note_role("daily_intent", "fallbacks")
                 return
             with self._lock:
-                for ag_name, intent in zip(names, res["intents"]):
-                    ag = self.agents.get(ag_name)
-                    if ag is None or ag.plan_day != day_idx:
-                        continue
-                    txt = str(intent).strip()
-                    txt = re.sub(r"^\d+[.)]\s*", "", txt)
-                    txt = txt.replace(ag.name + ":", "").strip()[:120]
-                    if txt:
-                        ag.intent = txt
-                        ag.intent_day = day_idx
-                        ag.memory.add(f"{ag.name}'s intention for today: {txt}", "thought", self.sim_min, importance=5)
+                plans = res.get("plans")
+                legacy_intents = res.get("intents")
+                if isinstance(plans, list):
+                    self._note_role("daily_intent", "completed")
+                    for ag_name, item in zip(names, plans):
+                        ag = self.agents.get(ag_name)
+                        if ag is None or ag.plan_day != day_idx or not isinstance(item, dict):
+                            continue
+                        txt = str(item.get("intent") or "").strip()
+                        txt = re.sub(r"^\d+[.)]\s*", "", txt).replace(ag.name + ":", "").strip()[:120]
+                        if txt:
+                            ag.intent = txt
+                            ag.intent_day = day_idx
+                            ag.memory.add(f"{ag.name}'s intention for today: {txt}", "thought", self.sim_min, importance=5)
+                        wh = item.get("wake_hour")
+                        if isinstance(wh, int):
+                            ag.apply_wake_hour(wh)
+                        oh = item.get("override_hour")
+                        os_sec = str(item.get("override_sector") or "none").strip()
+                        os_act = str(item.get("override_activity") or "").strip()
+                        if isinstance(oh, int) and oh > 0 and os_sec != "none":
+                            ag.apply_plan_override(oh, os_sec, os_act, self.maze)
+                        pr = str(item.get("party_rsvp") or "none").strip().lower()
+                        if ag.knows_party and ag.name != "Isabella Rodriguez":
+                            if pr == "attend":
+                                ag.party_rsvp = "attend"
+                                ag.ensure_party_in_plan(day_idx)
+                            elif pr == "decline":
+                                ag.party_rsvp = "decline"
+                                ag.remove_party_from_plan()
+                elif isinstance(legacy_intents, list):
+                    self._note_role("daily_intent", "completed")
+                    for ag_name, intent in zip(names, legacy_intents):
+                        ag = self.agents.get(ag_name)
+                        if ag is None or ag.plan_day != day_idx:
+                            continue
+                        txt = str(intent).strip()
+                        txt = re.sub(r"^\d+[.)]\s*", "", txt).replace(ag.name + ":", "").strip()[:120]
+                        if txt:
+                            ag.intent = txt
+                            ag.intent_day = day_idx
+                            ag.memory.add(f"{ag.name}'s intention for today: {txt}", "thought", self.sim_min, importance=5)
+                else:
+                    self._note_role("daily_intent", "fallbacks")
 
         def on_drop(_reason: str) -> None:
             with self._lock:
+                self._note_role("daily_intent", "fallbacks")
                 for ag_name in names:
                     ag = self.agents.get(ag_name)
                     if ag is not None and ag.intent_requested_day == day_idx and ag.intent_day != day_idx:
-                        ag.intent_requested_day = -1  # allow retry later today
+                        ag.intent_requested_day = -1
 
         ok = self.llm.enqueue(
-            priority=1,
+            priority=3,
             job_key=f"intent:{day_idx}:{names[0]}",
             job_type="daily_intent",
             system_prompt=SYSTEM_PREFIX,
             user_prompt=user,
-            schema_name="intents",
-            schema=INTENT_SCHEMA,
-            max_tokens=40 + 28 * len(batch),
+            schema_name="daily_plans",
+            schema=schema,
+            max_tokens=50 + 48 * len(batch),
             callback=on_done,
             stale=lambda: self._day() != day_idx,
             on_drop=on_drop,
@@ -1821,6 +2207,185 @@ class TinyvilleSimulation:
                 self._budget_tokens = max(-2.0, self._budget_tokens - 1.0)
             for ag in batch:
                 ag.intent_requested_day = day_idx
+
+    def _maybe_request_destinations(self, day_idx: int, mod: int) -> None:
+        if mod < 8 * 60 + 30 or mod > 20 * 60 + 30:
+            return
+        slot = (day_idx * 24 + mod // 60) // 3
+        if slot == self._dest_last_slot:
+            return
+        if not self._gpu_has_free_slot() or not self._budget_available():
+            return
+        if not self.llm.check_health():
+            return
+        cands: List[Tuple[Agent, int]] = []
+        for name in self.agent_order:
+            ag = self.agents[name]
+            if ag.asleep or ag.chat_partner is not None:
+                continue
+            nxt_idx = -1
+            for i, b in enumerate(ag.daily_plan):
+                if b.start_min > mod and b.activity != "sleeping" and b.source not in ("invite", "llm_dest", "llm_plan"):
+                    nxt_idx = i
+                    break
+            if nxt_idx >= 0 and (day_idx, nxt_idx) not in ag.dest_routed_blocks:
+                cands.append((ag, nxt_idx))
+        if not cands:
+            return
+        self._dest_last_slot = slot
+        batch = cands[: self.intent_batch]
+        self._enqueue_destination_batch(batch, day_idx, slot)
+
+    def _enqueue_destination_batch(self, batch: List[Tuple[Agent, int]], day_idx: int, slot: int) -> None:
+        valid_sectors = [HOME] + list(PUBLIC_HUBS)
+        valid_arenas = ["any", "cafe", "common room", "park", "library", "bar", "store", "home"]
+        ag_names = [ag.name for ag, _ in batch]
+        lines = []
+        for k, (ag, bidx) in enumerate(batch, 1):
+            blk = ag.daily_plan[bidx]
+            mems = ag.memory.retrieve(f"{ag.name} {ag.intent} plans", self.sim_min, top_k=2)
+            mem_s = "; ".join(m.description[:60] for m in mems)
+            lines.append(
+                f"{k}. {ag.name} ({ag.role}), intent='{ag.intent[:45]}', default={blk.sector}/{blk.activity[:30]} | mem: {mem_s}"
+            )
+        user = (
+            f"Choose the next destination sector, arena, and short activity (<8 words) for each resident "
+            f"based on their role, intent, and recent memories. Valid sectors: {valid_sectors}.\n"
+            + "\n".join(lines)
+        )
+        schema = destination_batch_schema(ag_names, valid_sectors, valid_arenas)
+        idx_map = {ag.name: bidx for ag, bidx in batch}
+        self._note_role("destination", "attempted")
+
+        def on_done(res: Optional[Dict[str, Any]]) -> None:
+            with self._lock:
+                if not res or not isinstance(res.get("choices"), list):
+                    self._note_role("destination", "fallbacks")
+                    return
+                self._note_role("destination", "completed")
+                for ch in res["choices"]:
+                    if not isinstance(ch, dict):
+                        continue
+                    aname = str(ch.get("agent") or "")
+                    ag = self.agents.get(aname)
+                    bidx = idx_map.get(aname)
+                    if ag is None or bidx is None or ag.plan_day != day_idx or bidx >= len(ag.daily_plan):
+                        continue
+                    blk = ag.daily_plan[bidx]
+                    if blk.source == "invite":
+                        continue
+                    sec_raw = str(ch.get("sector") or "").strip()
+                    if not sec_raw:
+                        continue
+                    sec = ag.home_sector if sec_raw == HOME else self.maze.resolve_sector(sec_raw)
+                    arn_raw = str(ch.get("arena") or "any").strip()
+                    arn = ag.home_arena if sec_raw == HOME else (None if arn_raw == "any" else arn_raw)
+                    act = str(ch.get("activity") or blk.activity).strip()[:70]
+                    blk.sector = sec
+                    blk.arena = arn
+                    blk.activity = act or blk.activity
+                    blk.source = "llm_dest"
+                    ag.dest_routed_blocks.add((day_idx, bidx))
+
+        def on_drop(_reason: str) -> None:
+            with self._lock:
+                self._note_role("destination", "fallbacks")
+
+        ok = self.llm.enqueue(
+            priority=3,
+            job_key=f"dest:{day_idx}:{slot}:{ag_names[0]}",
+            job_type="destination",
+            system_prompt=SYSTEM_PREFIX,
+            user_prompt=user,
+            schema_name="destinations",
+            schema=schema,
+            max_tokens=30 + 24 * len(batch),
+            callback=on_done,
+            stale=lambda: self._day() != day_idx,
+            on_drop=on_drop,
+        )
+        if ok:
+            if self.llm_adaptive:
+                self._take_budget()
+        else:
+            self._note_role("destination", "fallbacks")
+
+    def _queue_poignancy(self, agent_name: str, node_id: int, text: str) -> None:
+        if len(self._poignancy_buffer) < 24:
+            self._poignancy_buffer.append((agent_name, node_id, text[:110]))
+
+    def _maybe_request_poignancy(self) -> None:
+        if len(self._poignancy_buffer) < 5:
+            return
+        if self.llm_poignancy == "auto" and not (self._gpu_idle() and self._budget_available()):
+            return
+        if not self.llm.check_health():
+            return
+        batch = self._poignancy_buffer[:6]
+        del self._poignancy_buffer[:6]
+        ids = [nid for _, nid, _ in batch]
+        lines = [f"{nid}: {txt}" for _, nid, txt in batch]
+        user = "Rate the emotional/social poignancy (1=mundane, 10=major life/town news) of each memory:\n" + "\n".join(lines)
+        schema = poignancy_batch_schema(ids)
+        self._note_role("poignancy", "attempted")
+
+        def on_done(res: Optional[Dict[str, Any]]) -> None:
+            with self._lock:
+                if not res or not isinstance(res.get("scores"), list):
+                    self._note_role("poignancy", "fallbacks")
+                    return
+                self._note_role("poignancy", "completed")
+                by_id = {nid: aname for aname, nid, _ in batch}
+                for item in res["scores"]:
+                    if not isinstance(item, dict):
+                        continue
+                    nid = item.get("id")
+                    sc = item.get("score")
+                    aname = by_id.get(nid)
+                    if aname and isinstance(sc, int):
+                        ag = self.agents.get(aname)
+                        if ag:
+                            ag.memory.update_importance(nid, sc)
+
+        def on_drop(_reason: str) -> None:
+            with self._lock:
+                self._note_role("poignancy", "fallbacks")
+
+        ok = self.llm.enqueue(
+            priority=4,
+            job_key=f"poig:{ids[0]}:{ids[-1]}",
+            job_type="poignancy",
+            system_prompt=SYSTEM_PREFIX,
+            user_prompt=user,
+            schema_name="poignancy",
+            schema=schema,
+            max_tokens=16 + 10 * len(batch),
+            callback=on_done,
+            on_drop=on_drop,
+        )
+        if ok:
+            if self.llm_adaptive:
+                self._take_budget()
+        else:
+            self._note_role("poignancy", "fallbacks")
+
+    def _maybe_midday_reflection(self, day_idx: int, mod: int) -> None:
+        if mod < 11 * 60 or mod >= 21 * 60 or self.llm_reflections in ("0", "off", "false", "no"):
+            return
+        if not (self._gpu_idle() and self._budget_available()):
+            return
+        for name in self.agent_order:
+            ag = self.agents[name]
+            if ag.midday_reflected_day == day_idx:
+                continue
+            if ag.memory.should_reflect(150):
+                ag.midday_reflected_day = day_idx
+                ag.memory.reset_importance_accumulator()
+                snap = self._reflection_snapshot(ag, day_idx)
+                if snap is not None:
+                    res = self._compute_reflection(snap)
+                    self._apply_reflection(ag, day_idx, res)
+                break
 
     # ------------------------------------------------------------------ reflection (code)
     def _drain_reflections(self, day_idx: int) -> None:
@@ -1948,6 +2513,7 @@ class TinyvilleSimulation:
         insight = result["insight"]
         bits = result["bits"]
         ag.memory.add(insight, "thought", self.sim_min, importance=6)
+        ag.memory.reset_importance_accumulator()
         self._log_feed("thought", f"{ag.first_name} reflected on the day.", [ag.name])
         if self.llm_reflections in ("0", "off", "false", "no") or not self.llm.enabled:
             return
@@ -1970,17 +2536,22 @@ class TinyvilleSimulation:
             f"Write one short first-person insight under 20 words."
         )
 
+        self._note_role("reflection", "attempted")
+
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             if res and res.get("insight"):
                 insight = str(res["insight"]).strip()[:180]
-                # Compute the embedding before taking the simulation lock.
                 self.embedder.embed(insight.strip())
                 with self._lock:
+                    self._note_role("reflection", "completed")
                     if self.agents.get(ag.name) is ag:
                         ag.memory.add(insight, "thought", self.sim_min, importance=7)
+            else:
+                with self._lock:
+                    self._note_role("reflection", "fallbacks")
 
         return bool(self.llm.enqueue(
-            priority=3,
+            priority=4,
             job_key=f"reflect:{ag.name}:{day_idx}",
             job_type="reflection",
             system_prompt=SYSTEM_PREFIX,
@@ -2006,7 +2577,11 @@ class TinyvilleSimulation:
             if "valentine" in low and "party" in low and not ag.knows_party:
                 ag.knows_party = True
                 ag.party_invited_by = "whisper"
-                ag.ensure_party_in_plan(self._day())
+                if "skip" not in low and "decline" not in low and "not go" not in low:
+                    ag.party_rsvp = "attend"
+                    ag.ensure_party_in_plan(self._day())
+                else:
+                    ag.party_rsvp = "decline"
             if "sam" in low and "mayor" in low and not ag.knows_mayor:
                 ag.knows_mayor = True
                 ag.mayor_heard_from = "whisper"
@@ -2036,6 +2611,12 @@ class TinyvilleSimulation:
         if self.llm.enabled:
             # Player questions are top priority: synchronous, never queued behind sim jobs.
             res = self.llm.call_sync("interview", SYSTEM_PREFIX, user, "interview", INTERVIEW_SCHEMA, max_tokens=90)
+        with self._lock:
+            self._note_role("interview", "attempted")
+            if res and res.get("reply"):
+                self._note_role("interview", "completed")
+            else:
+                self._note_role("interview", "fallbacks")
         if res and res.get("reply"):
             return {"ok": True, "agent": agent_name, "reply": str(res["reply"]).strip(), "source": "llm"}
         fallback = f"I'm {act} at {sec}."
@@ -2046,12 +2627,39 @@ class TinyvilleSimulation:
     # ------------------------------------------------------------------ metrics / views
     def spread_metrics(self) -> List[Dict[str, Any]]:
         party = [n for n in self.agent_order if self.agents[n].knows_party]
+        attending = [n for n in self.agent_order if self.agents[n].attending_party]
+        declined = [n for n in self.agent_order if self.agents[n].party_rsvp == "decline"]
         mayor = [n for n in self.agent_order if self.agents[n].knows_mayor]
         total = len(self.agent_order)
         return [
-            {"id": "valentines_party", "label": "Valentine's Day Party", "count": len(party), "total": total, "agents": party},
+            {
+                "id": "valentines_party",
+                "label": "Valentine's Day Party",
+                "count": len(party),
+                "attending": len(attending),
+                "declined": len(declined),
+                "total": total,
+                "agents": party,
+            },
             {"id": "mayoral_election", "label": "Sam's Mayoral Run", "count": len(mayor), "total": total, "agents": mayor},
         ]
+
+    def role_metrics(self) -> Dict[str, Dict[str, Any]]:
+        s = self.llm.stats()
+        calls = s.get("calls_by_type", {})
+        lats = s.get("avg_latency_by_type_s", {})
+        out: Dict[str, Dict[str, Any]] = {}
+        for role, st in self.role_stats.items():
+            c = int(calls.get(role, 0))
+            fb = int(st.get("fallbacks", 0))
+            denom = c + fb
+            out[role] = {
+                "calls": c,
+                "avg_latency_s": lats.get(role, 0.0),
+                "fallbacks": fb,
+                "fallback_rate": round(fb / denom, 3) if denom else 0.0,
+            }
+        return out
 
     def plan_metrics(self) -> Dict[str, Any]:
         day_idx = self._day()
@@ -2100,6 +2708,8 @@ class TinyvilleSimulation:
         sim_hours = max(1 / 60.0, self.sim_min / 60.0)
         s["calls_per_sim_hour"] = round(s["total_calls"] / sim_hours, 2)
         s["conversations"] = dict(self.conv_counts)
+        s["roles"] = self.role_metrics()
+        s["legacy_diffusion"] = self.legacy_diffusion
         s.update(self.llm_conversation_metrics())
         s.update(self.plan_metrics())
         return s
@@ -2201,9 +2811,12 @@ class TinyvilleSimulation:
                 "activity": ag.current_activity,
                 "emoji": ag.current_emoji,
                 "intent": ag.intent if ag.intent_day == ag.plan_day else "",
-                "attending_party": ag.knows_party,
+                "knows_party": ag.knows_party,
+                "attending_party": ag.attending_party,
+                "party_rsvp": ag.party_rsvp,
                 "party_invited_by": ag.party_invited_by,
                 "knows_mayor": ag.knows_mayor,
+                "relationships": self.relationships.top_for(ag.name),
                 "plan": [b.to_dict() for b in ag.daily_plan],
                 "memories": ag.memory.recent(14),
                 "conversation": conv.to_dict(self.sim_min) if conv else None,

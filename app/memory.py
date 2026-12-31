@@ -1,12 +1,12 @@
-"""Park et al. (2023) Memory Stream with heuristic importance scoring.
+"""Park et al. (2023) Memory Stream with unbiased importance scoring and MiniLM novelty.
 
-Offloads poignancy/importance scoring and embeddings from the LLM while
-preserving the exact 3-factor retrieval formula (recency + importance + relevance).
+v0.4 fixes the Hobbs Cafe location-inflation bug (removes place names from HIGH_SALIENCE),
+adds MiniLM cosine novelty/surprise scoring, and exposes importance_accumulator reflection triggers.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -20,11 +20,13 @@ STOPWORDS = {
     "she", "he", "they", "their", "them", "you", "your", "our", "we",
 }
 
+# Social and event salience words only (v0.4: no location names such as "hobbs").
 HIGH_SALIENCE = {
-    "party", "valentine", "valentines", "invited", "invitation", "mayor",
+    "party", "valentine", "valentine's", "valentines", "invited", "invitation", "mayor",
     "election", "campaign", "crush", "love", "secret", "argument", "fight",
     "concert", "gallery", "deadline", "emergency", "celebrate", "wedding",
-    "announced", "rumor", "news", "hobbs", "5pm", "february",
+    "announced", "rumor", "news", "rsvp", "decline", "declined", "attending",
+    "fire", "storm", "award", "promoted", "proposal", "dispute",
 }
 
 ROUTINE_WORDS = {
@@ -40,13 +42,13 @@ def extract_keywords(text: str) -> Set[str]:
 
 
 def score_importance(text: str, kind: str, recent_texts: Optional[List[str]] = None) -> int:
-    """Deterministic 1-10 poignancy scorer (0 LLM calls)."""
+    """Deterministic 1-10 poignancy scorer (0 LLM calls, location-neutral)."""
     low = text.lower()
     words = set(WORD_RE.findall(low))
     if kind == "thought":
         score = 7.0
     elif kind == "chat":
-        score = 6.0
+        score = 5.0 if "made small talk" in low else 6.0
     else:
         score = 3.5
 
@@ -68,7 +70,7 @@ def score_importance(text: str, kind: str, recent_texts: Optional[List[str]] = N
                     if ov > max_overlap:
                         max_overlap = ov
             if max_overlap < 0.25:
-                score += 0.8
+                score += 0.7
             elif max_overlap > 0.7:
                 score -= 1.2
 
@@ -121,8 +123,18 @@ class MemoryStream:
         partner: Optional[str] = None,
     ) -> MemoryNode:
         desc = description.strip()
-        recent = [n.description for n in self.nodes[-6:]]
-        imp = importance if importance is not None else score_importance(desc, kind, recent)
+        emb = self.embedder.embed(desc)
+        if importance is not None:
+            imp = max(1, min(10, int(round(importance))))
+        else:
+            recent = [n.description for n in self.nodes[-6:]]
+            imp = score_importance(desc, kind, recent)
+            # v0.4: MiniLM cosine novelty adjustment vs recent memories (location-neutral)
+            if self.nodes and "made small talk" not in desc.lower():
+                recent_embs = self.nodes[-8:]
+                max_sim = max(float(np.dot(emb, n.embedding)) for n in recent_embs)
+                if max_sim > 0.88:
+                    imp = max(1, imp - 1)
         node = MemoryNode(
             node_id=self._next_id,
             kind=kind,
@@ -131,48 +143,72 @@ class MemoryStream:
             last_accessed_min=sim_min,
             importance=imp,
             keywords=extract_keywords(desc),
-            embedding=self.embedder.embed(desc),
+            embedding=emb,
             partner=partner,
         )
         self._next_id += 1
         self.nodes.append(node)
-        if kind in ("event", "chat"):
-            self.importance_accumulator += imp
+        self.importance_accumulator += imp
         if len(self.nodes) > self.max_nodes:
-            # Keep thoughts & high-importance memories, drop oldest low-importance routine events
-            keep = sorted(self.nodes, key=lambda n: (self._story(n), n.kind == "thought", n.importance >= 6, n.created_min))
-            self.nodes = sorted(keep[-self.max_nodes :], key=lambda n: n.node_id)
+            # Drop oldest low-importance routine nodes first; keep story memories and reflections.
+            keep: List[MemoryNode] = []
+            dropped = 0
+            need = len(self.nodes) - self.max_nodes
+            for n in self.nodes:
+                if dropped < need and n.importance <= 5 and n.kind != "thought" and not self._story(n):
+                    dropped += 1
+                    continue
+                keep.append(n)
+            if len(keep) > self.max_nodes:
+                keep = keep[-self.max_nodes:]
+            self.nodes = keep
         return node
 
-    def retrieve(self, query: str, sim_min: int, top_k: int = 5) -> List[MemoryNode]:
-        if not self.nodes:
-            return []
-        q_emb = self.embedder.embed(query)
-        recs = []
-        imps = []
-        rels = []
-        for n in self.nodes:
-            hours = max(0.0, (sim_min - n.last_accessed_min) / 60.0)
-            recs.append(self.recency_decay ** hours)
-            imps.append(float(n.importance))
-            rels.append(self.embedder.cosine(q_emb, n.embedding))
-
-        scored: List[Tuple[float, MemoryNode]] = [
-            (0.6 * recs[i] + 0.8 * (imps[i] / 10.0) + 1.6 * max(0.0, rels[i]), self.nodes[i])
-            for i in range(len(self.nodes))
-        ]
-        scored.sort(key=lambda x: x[0], reverse=True)
-        picked = [n for _, n in scored[:top_k]]
-        for n in picked:
-            n.last_accessed_min = sim_min
-        return picked
-
-    def knows_topic(self, keywords: Tuple[str, ...]) -> bool:
-        for n in self.nodes:
-            low = n.description.lower()
-            if all(k in low for k in keywords):
+    def update_importance(self, node_id: int, new_importance: int) -> bool:
+        val = max(1, min(10, int(round(new_importance))))
+        for n in reversed(self.nodes):
+            if n.node_id == node_id:
+                delta = val - n.importance
+                n.importance = val
+                self.importance_accumulator = max(0, self.importance_accumulator + delta)
                 return True
         return False
 
-    def recent(self, limit: int = 12) -> List[Dict[str, object]]:
-        return [n.to_dict() for n in reversed(self.nodes[-limit:])]
+    def should_reflect(self, threshold: int = 150) -> bool:
+        return self.importance_accumulator >= threshold and len(self.nodes) >= 4
+
+    def reset_importance_accumulator(self) -> None:
+        self.importance_accumulator = 0
+
+    def retrieve(self, query: str, sim_min: int, top_k: int = 5) -> List[MemoryNode]:
+        """Exact Park et al. 3-factor retrieval: min-max normalised recency + importance + relevance."""
+        if not self.nodes:
+            return []
+        q_emb = self.embedder.embed(query)
+        n = len(self.nodes)
+        rec = np.empty(n, dtype=np.float32)
+        imp = np.empty(n, dtype=np.float32)
+        rel = np.empty(n, dtype=np.float32)
+        for i, node in enumerate(self.nodes):
+            hours = max(0.0, (sim_min - node.last_accessed_min) / 60.0)
+            rec[i] = self.recency_decay ** hours
+            imp[i] = float(node.importance)
+            rel[i] = float(np.dot(q_emb, node.embedding))
+
+        def _norm(arr: np.ndarray) -> np.ndarray:
+            lo, hi = float(arr.min()), float(arr.max())
+            if hi - lo < 1e-6:
+                return np.full_like(arr, 0.5)
+            return (arr - lo) / (hi - lo)
+
+        scores = _norm(rec) + _norm(imp) + _norm(rel)
+        idx = np.argsort(scores)[::-1][:top_k]
+        out: List[MemoryNode] = []
+        for i in idx:
+            node = self.nodes[int(i)]
+            node.last_accessed_min = sim_min
+            out.append(node)
+        return out
+
+    def recent(self, k: int = 12) -> List[Dict[str, object]]:
+        return [n.to_dict() for n in self.nodes[-k:][::-1]]
