@@ -1305,6 +1305,16 @@ class TinyvilleSimulation:
             return 2
         return 3
 
+    def _has_spare_llm_budget(self) -> bool:
+        """Spare budget: bucket nearly full, GPU has a free slot, and nothing is queued."""
+        if not self.llm_adaptive:
+            return False
+        self._refresh_budget()
+        if self._budget_tokens < 1.75:
+            return False
+        load, slots = self._llm_load()
+        return load < slots and self.llm.queue_depth() == 0
+
     def _llm_conv_allowed(self, a: Agent, b: Agent, day_idx: int) -> bool:
         # Hold at most a couple of pairs for generated dialogue, leaving the
         # rest of the town free to walk and talk.
@@ -1315,8 +1325,12 @@ class TinyvilleSimulation:
             return False
         if b.llm_conv_days.get(day_idx, 0) >= self.llm_conv_per_agent_day:
             return False
-        if a.llm_pair_days.get((b.name, day_idx), 0) >= self.llm_conv_per_pair_day:
-            return False
+        pair_count = a.llm_pair_days.get((b.name, day_idx), 0)
+        if pair_count >= self.llm_conv_per_pair_day:
+            # With spare budget, let a familiar pair have a few more LLM conversations.
+            # An explicit cap of 0 still disables them.
+            spare_cap = self.llm_conv_per_pair_day * 2
+            return self.llm_conv_per_pair_day > 0 and pair_count < spare_cap and self._has_spare_llm_budget()
         return True
 
     def _has_nearby_priority(self, a: Agent, b: Agent, my_priority: int) -> bool:

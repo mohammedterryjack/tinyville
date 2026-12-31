@@ -324,7 +324,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.3")
+            self.assertEqual(h["version"], "0.3.1")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_budget"):
                 self.assertIn(key, h)
@@ -334,6 +334,103 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class TestV031NightlyReflections(unittest.TestCase):
+    def _night(self, n, live):
+        emb = LocalEmbedder(os.environ.get("EMBED_MODEL_DIR", "/tmp/models/minilm"))
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=n, llm_client=LocalLLMClient(enabled=False), embedder=emb, seed=42)
+        self.addCleanup(sim.stop)
+        while sim._mod() != 21 * 60 + 29:
+            sim.step_one_minute()
+        if live:
+            # Enable live background mode; paused ticker leaves time under test control.
+            sim.paused = True
+            sim.start_background_ticker()
+
+        threads = set()
+        compute = sim._compute_reflection
+
+        def tracked(snap):
+            threads.add(threading.current_thread().name)
+            # Even when MiniLM is unavailable (CI), make the cost of a reflection visible.
+            time.sleep(0.01)
+            return compute(snap)
+
+        sim._compute_reflection = tracked
+        ticks = []
+        for _ in range(n * 4 + 10):
+            t = time.perf_counter()
+            sim.step_one_minute()
+            ticks.append((time.perf_counter() - t) * 1000.0)
+            if live:
+                end = time.time() + 1.0
+                while time.time() < end:
+                    state = sim.__dict__.get("_reflection_work")
+                    if not state or not state["inflight"] or not state["results"].empty():
+                        break
+                    time.sleep(0.005)
+
+        counts = [
+            sum(1 for m in ag.memory.nodes if m.description.startswith("Looking back on today"))
+            for ag in sim.agents.values()
+        ]
+        print(f"night n={n} live={live} backend={emb.backend} max_tick_ms={max(ticks):.2f} "
+              f"2130_ms={ticks[0]:.2f} reflections={sum(counts)}", flush=True)
+        self.assertEqual(counts, [1] * n)
+        self.assertLess(max(ticks), 60.0, f"{n} agents")
+        if live:
+            self.assertEqual(threads, {"nightly-reflection"})
+        return sim
+
+    def test_nightly_reflections_background_12_agents(self):
+        self._night(12, True)
+
+    def test_nightly_reflections_background_25_agents(self):
+        self._night(25, True)
+
+    def test_nightly_reflections_spread_during_manual_steps(self):
+        self._night(12, False)
+
+    def test_reset_discards_background_reflection(self):
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=LocalLLMClient(enabled=False),
+                                  embedder=LocalEmbedder("/nonexistent"), seed=42)
+        self.addCleanup(sim.stop)
+        for ag in sim.agents.values():
+            ag.memory.add(f"{ag.first_name} visited the library.", kind="chat", sim_min=0)
+            ag.memory.add(f"{ag.first_name} bought bread at the market.", kind="chat", sim_min=0)
+        sim.paused = True
+        sim.start_background_ticker()
+        with sim._lock:
+            sim._nightly_reflection_tick(sim._day(), 21 * 60 + 30)
+            old_agents = list(sim.agents.values())
+            sim.reset(12)
+        end = time.time() + 2
+        while time.time() < end and sim._reflection_work["results"].empty():
+            time.sleep(0.01)
+        with sim._lock:
+            sim._nightly_reflection_tick(sim._day(), sim._mod())
+            self.assertFalse(any(m.description.startswith("Looking back on today")
+                                 for ag in list(sim.agents.values()) + old_agents
+                                 for m in ag.memory.nodes))
+
+    def test_spare_budget_allows_more_repeat_conversations(self):
+        stub = LatencyStub(latency=0.05, workers=2)
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=stub,
+                                  embedder=LocalEmbedder("/nonexistent"), seed=3)
+        self.addCleanup(stub.stop)
+        self.addCleanup(sim.stop)
+        a, b = sim.agents["Maria Lopez"], sim.agents["Klaus Mueller"]
+        day = sim._day()
+        a.llm_pair_days[(b.name, day)] = sim.llm_conv_per_pair_day
+        sim._budget_tokens = 2.0
+        self.assertTrue(sim._llm_conv_allowed(a, b, day))
+        sim._budget_tokens = 1.0
+        sim._budget_t = time.monotonic()
+        self.assertFalse(sim._llm_conv_allowed(a, b, day))
+        sim._budget_tokens = 2.0
+        a.llm_pair_days[(b.name, day)] = sim.llm_conv_per_pair_day * 2
+        self.assertFalse(sim._llm_conv_allowed(a, b, day))
 
 
 if __name__ == "__main__":
