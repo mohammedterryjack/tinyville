@@ -1,0 +1,58 @@
+name: Publish Jetson ARM64 Image to GHCR
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile.jetson"
+      - "app/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/publish-jetson-image.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: |
+          python3 -m pip install --quiet numpy || python3 -m pip install --quiet --break-system-packages numpy
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/arm64 CUDA image
+        run: |
+          docker build -f Dockerfile.jetson \
+            -t ghcr.io/mohammedterryjack/tinyville:jetson \
+            -t ghcr.io/mohammedterryjack/tinyville:latest \
+            .
+          for tag in jetson latest; do
+            for attempt in 1 2 3 4; do
+              echo "Pushing :$tag (attempt $attempt)..."
+              if docker push "ghcr.io/mohammedterryjack/tinyville:$tag"; then
+                break
+              fi
+              [ "$attempt" -eq 4 ] && exit 1
+              sleep 10
+            done
+          done
+          docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/mohammedterryjack/tinyville:jetson

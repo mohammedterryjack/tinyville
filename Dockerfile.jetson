@@ -1,0 +1,88 @@
+# Tinyville — NVIDIA Jetson Orin Nano CUDA build (linux/arm64, glibc)
+# For JetPack 6.2.1 / L4T R36.4.x (CUDA 12.6, SM 8.7) and AdmiralOS
+# (https://docs.admrl.co/core-concepts/jetson-orin-cuda/):
+#   * linux/arm64 glibc userspace (NVIDIA L4T base image, Ubuntu 22.04)
+#   * CUDA runtime libs inside image; host libcuda.so.1 injected by AdmiralOS / nvidia runtime
+#   * llama.cpp b13584 built with GGML_CUDA=ON, CMAKE_CUDA_ARCHITECTURES=87
+#   * Qwen3-1.7B Q4_K_M (1.11 GB, Apache-2.0) baked in, all layers on GPU (-ngl 99)
+#   * all-MiniLM-L6-v2 quantized ONNX (22 MB, Apache-2.0) on CPU for local embeddings
+#   * Serves live Smallville pixel-art UI & API on port 8093
+
+FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0 AS llama-build
+ARG CMAKE_VERSION=3.31.6
+ARG LLAMA_BUILD=b13584
+
+RUN mkdir -p /opt/cmake /src \
+ && wget -qO /tmp/cmake.tar.gz "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-aarch64.tar.gz" \
+ && wget -qO /tmp/llama.tar.gz "https://github.com/ggml-org/llama.cpp/archive/refs/tags/${LLAMA_BUILD}.tar.gz" \
+ && tar -xzf /tmp/cmake.tar.gz -C /opt/cmake --strip-components=1 \
+ && tar -xzf /tmp/llama.tar.gz -C /src \
+ && rm -f /tmp/cmake.tar.gz /tmp/llama.tar.gz
+
+ENV PATH=/opt/cmake/bin:/usr/local/cuda/bin:$PATH
+RUN cd /src/llama.cpp-${LLAMA_BUILD} \
+ && cmake -B build -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=87 \
+      -DGGML_NATIVE=OFF \
+      -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+      -DLLAMA_BUILD_SERVER=ON \
+ && cmake --build build --target llama-server -j"$(nproc)" \
+ && mkdir -p /out && cp -a build/bin/. /out/
+
+FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0
+LABEL org.opencontainers.image.source="https://github.com/mohammedterryjack/tinyville" \
+      org.opencontainers.image.description="Tinyville — Stanford Smallville (Generative Agents) running 100% locally on NVIDIA Jetson Orin Nano with Qwen3-1.7B CUDA + MiniLM ONNX" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV PYTHONUNBUFFERED=1 \
+    MODEL_PATH=/app/models/llm/Qwen3-1.7B-Q4_K_M.gguf \
+    EMBED_MODEL_DIR=/app/models/minilm \
+    LLM_MODEL_NAME=Qwen3-1.7B-Q4_K_M \
+    LLAMA_URL=http://127.0.0.1:8092 \
+    LLAMA_HOST=127.0.0.1 \
+    LLAMA_NGL=99 \
+    LLM_CTX=4096 \
+    LLAMA_PARALLEL=2 \
+    LLAMA_FLASH_ATTN=1 \
+    LLAMA_KV_Q8=1 \
+    LLAMA_THREADS=4 \
+    LLM_WORKERS=2 \
+    DEFAULT_AGENTS=25 \
+    DEFAULT_SPEED=2 \
+    PORT=8093 \
+    LD_LIBRARY_PATH=/opt/llama:/usr/local/cuda/lib64
+
+COPY --from=llama-build /out/ /opt/llama/
+RUN ln -s /opt/llama/llama-server /usr/local/bin/llama-server \
+ && echo /opt/llama > /etc/ld.so.conf.d/llama.conf && ldconfig \
+ && (ldd /opt/llama/llama-server | tee /tmp/ldd.txt) \
+ && ! grep "not found" /tmp/ldd.txt | grep -v "libcuda.so.1" \
+ && rm -f /tmp/ldd.txt
+
+# Install onnxruntime (CPU, aarch64) and json-repair cleanly without leaving apt/pip caches
+RUN if ! python3 -m pip --version >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends python3-pip; \
+    fi \
+ && python3 -m pip install --no-cache-dir onnxruntime==1.19.2 json-repair==0.64.11 \
+ && rm -rf /var/lib/apt/lists/* /root/.cache \
+ && python3 -c "import numpy, onnxruntime, json_repair; print('deps ok:', numpy.__version__, onnxruntime.__version__)"
+
+WORKDIR /app
+RUN mkdir -p /app/models/llm /app/models/minilm /app/data \
+ && wget -qO /app/models/llm/Qwen3-1.7B-Q4_K_M.gguf \
+    "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf" \
+ && wget -qO /app/models/minilm/model_quantized.onnx \
+    "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model_quantized.onnx" \
+ && wget -qO /app/models/minilm/vocab.txt \
+    "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/vocab.txt"
+
+COPY LICENSE NOTICE /app/
+COPY app /app/app
+COPY scripts/entrypoint.sh /app/scripts/entrypoint.sh
+RUN chmod +x /app/scripts/entrypoint.sh
+
+EXPOSE 8093
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s \
+  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=4)" || exit 1
+
+ENTRYPOINT ["/app/scripts/entrypoint.sh"]

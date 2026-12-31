@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Tinyville — Smallville on Jetson</title>
+<style>
+  :root {
+    --bg: #121614;
+    --panel: rgba(20, 25, 23, 0.92);
+    --panel-solid: #161c19;
+    --border: rgba(255, 255, 255, 0.11);
+    --text: #eef3ee;
+    --muted: #98a89d;
+    --accent: #7be082;
+    --warm: #f6c465;
+    --pink: #f48fb1;
+    --blue: #7ec8f8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  #viewport { position: fixed; inset: 0; touch-action: none; cursor: grab; }
+  #viewport.dragging { cursor: grabbing; }
+  canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+
+  /* Minimalist Top HUD */
+  .topbar {
+    position: fixed; top: 10px; left: 10px; right: 10px; z-index: 20;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    pointer-events: none;
+  }
+  .pill {
+    pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    border-radius: 10px; padding: 6px 10px; font-size: 13px;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+  }
+  .brand { font-weight: 700; letter-spacing: 0.2px; color: var(--accent); }
+  .clock { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .btn {
+    background: rgba(255,255,255,0.07); color: var(--text); border: 1px solid transparent;
+    border-radius: 7px; padding: 4px 8px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: background 0.12s;
+  }
+  .btn:hover { background: rgba(255,255,255,0.15); }
+  .btn.active { background: var(--accent); color: #0f1a11; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #e06c75; display: inline-block; }
+  .dot.ok { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .dot.warn { background: var(--warm); }
+  .spacer { flex: 1; }
+
+  /* Zoom & Minimap */
+  .zoom-controls {
+    position: fixed; left: 12px; bottom: 12px; z-index: 20;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .minimap-wrap {
+    position: fixed; left: 54px; bottom: 12px; z-index: 20;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 4px; box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+  }
+  #minimap { width: 168px; height: 120px; border-radius: 6px; cursor: pointer; display: block; }
+
+  /* Collapsible Drawer */
+  .drawer {
+    position: fixed; top: 58px; right: 10px; bottom: 10px; width: 340px; max-width: calc(100vw - 20px);
+    z-index: 25; background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-radius: 12px; display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+    transition: transform 0.2s ease, opacity 0.2s ease;
+  }
+  .drawer.hidden { transform: translateX(370px); opacity: 0; pointer-events: none; }
+  .drawer-tabs {
+    display: flex; border-bottom: 1px solid var(--border); padding: 6px; gap: 6px;
+  }
+  .drawer-tabs .btn { flex: 1; padding: 6px; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  .section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin-bottom: 6px; font-weight: 700; }
+
+  .agent-header { display: flex; gap: 10px; align-items: center; }
+  .portrait { width: 52px; height: 52px; border-radius: 10px; border: 1px solid var(--border); background: #222b26; image-rendering: pixelated; object-fit: cover; flex-shrink: 0; }
+  .agent-name { font-size: 16px; font-weight: 700; }
+  .agent-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .status-box { background: rgba(255,255,255,0.05); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+  .badge { display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,0.1); color: var(--muted); text-transform: uppercase; }
+  .badge.llm { background: rgba(123,224,130,0.2); color: var(--accent); }
+  .badge.invite { background: rgba(244,143,177,0.22); color: var(--pink); }
+  .badge.thought { background: rgba(126,200,248,0.2); color: var(--blue); }
+  .badge.chat { background: rgba(246,196,101,0.2); color: var(--warm); }
+
+  .list { display: flex; flex-direction: column; gap: 6px; }
+  .row { font-size: 12px; line-height: 1.4; background: rgba(255,255,255,0.035); border-radius: 7px; padding: 6px 8px; }
+  .row .meta { color: var(--muted); font-size: 11px; margin-bottom: 2px; display: flex; justify-content: space-between; gap: 6px; }
+
+  .spread-bar { background: rgba(255,255,255,0.06); border-radius: 6px; height: 7px; overflow: hidden; margin-top: 4px; }
+  .spread-fill { height: 100%; background: linear-gradient(90deg, var(--pink), var(--warm)); transition: width 0.3s; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip {
+    font-size: 11px; padding: 4px 7px; border-radius: 7px;
+    background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+    color: var(--text); cursor: pointer;
+  }
+  .chip:hover { background: rgba(255,255,255,0.14); }
+  .chip.selected { border-color: var(--accent); color: var(--accent); }
+  .chip.party { border-color: rgba(244,143,177,0.55); }
+
+  .input-row { display: flex; gap: 6px; }
+  .input-row input {
+    flex: 1; background: rgba(0,0,0,0.35); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 8px; color: var(--text); font-size: 12px; outline: none;
+  }
+  .input-row input:focus { border-color: var(--accent); }
+  .reply-box { font-size: 12px; background: rgba(123,224,130,0.1); border: 1px solid rgba(123,224,130,0.3); border-radius: 7px; padding: 7px 9px; margin-top: 6px; }
+
+  @media (max-width: 720px) {
+    .minimap-wrap { display: none; }
+    .drawer {
+      top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; max-width: none; height: 48vh;
+    }
+    .drawer.hidden { transform: translateY(55vh); }
+  }
+</style>
+</head>
+<body>
+<div id="viewport"><canvas id="world"></canvas></div>
+
+<div class="topbar">
+  <div class="pill">
+    <span class="brand">Tinyville</span>
+    <span class="clock" id="clock">Loading…</span>
+  </div>
+  <div class="pill">
+    <button class="btn" id="btn-pause" title="Play / Pause">⏸</button>
+    <button class="btn" data-speed="1">1×</button>
+    <button class="btn active" data-speed="2">2×</button>
+    <button class="btn" data-speed="5">5×</button>
+    <button class="btn" data-speed="15">15×</button>
+  </div>
+  <div class="pill">
+    <span style="color:var(--muted);font-size:12px;">NPCs</span>
+    <button class="btn" data-agents="8">8</button>
+    <button class="btn" data-agents="12">12</button>
+    <button class="btn active" data-agents="25">25</button>
+  </div>
+  <div class="pill" id="llm-pill" title="Local LLM status">
+    <span class="dot" id="llm-dot"></span>
+    <span id="llm-label">LLM…</span>
+  </div>
+  <div class="spacer"></div>
+  <div class="pill">
+    <button class="btn active" id="btn-drawer">Panel</button>
+  </div>
+</div>
+
+<div class="zoom-controls">
+  <button class="pill btn" id="btn-zin">+</button>
+  <button class="pill btn" id="btn-zout">−</button>
+  <button class="pill btn" id="btn-center" title="Center on Hobbs Cafe">⌖</button>
+</div>
+
+<div class="minimap-wrap">
+  <canvas id="minimap" width="168" height="120"></canvas>
+</div>
+
+<aside class="drawer" id="drawer">
+  <div class="drawer-tabs">
+    <button class="btn active" id="tab-town">Town</button>
+    <button class="btn" id="tab-agent">Agent</button>
+    <button class="btn" id="btn-follow" style="flex:0 0 auto;" title="Follow selected agent">Follow</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<script>
+const TILE = 32;
+const MAP_W = 140 * TILE;
+const MAP_H = 100 * TILE;
+
+const canvas = document.getElementById('world');
+const ctx = canvas.getContext('2d');
+const mini = document.getElementById('minimap');
+const mctx = mini.getContext('2d');
+
+const bgImg = new Image(); bgImg.src = '/assets/map_bg.webp';
+const fgImg = new Image(); fgImg.src = '/assets/map_fg.png';
+const miniImg = new Image(); miniImg.src = '/assets/map_mini.webp';
+const spriteCache = {};
+
+let meta = { sectors: [] };
+let state = null;
+let smoothPos = {}; // name -> {x, y, frame}
+let selectedAgent = null;
+let selectedDetail = null;
+let followAgent = false;
+let activeTab = 'town';
+let drawerOpen = window.innerWidth > 720;
+let lastInterviewReply = null;
+
+// Camera centered near Hobbs Cafe & town center (tile 72, 46)
+const cam = { x: 72 * TILE, y: 36 * TILE, zoom: 0.72 };
+
+function getSprite(file) {
+  if (!spriteCache[file]) {
+    const im = new Image();
+    im.src = '/assets/characters/' + file;
+    spriteCache[file] = im;
+  }
+  return spriteCache[file];
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Pan & zoom interactions
+let dragging = false, dragMoved = false, lastX = 0, lastY = 0;
+const vp = document.getElementById('viewport');
+vp.addEventListener('pointerdown', e => {
+  dragging = true; dragMoved = false; lastX = e.clientX; lastY = e.clientY;
+  vp.classList.add('dragging');
+});
+window.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  if (Math.hypot(dx, dy) > 4) { dragMoved = true; followAgent = false; updateFollowBtn(); }
+  cam.x = Math.max(0, Math.min(MAP_W, cam.x - dx / cam.zoom));
+  cam.y = Math.max(0, Math.min(MAP_H, cam.y - dy / cam.zoom));
+  lastX = e.clientX; lastY = e.clientY;
+});
+window.addEventListener('pointerup', e => {
+  if (!dragging) return;
+  dragging = false;
+  vp.classList.remove('dragging');
+  if (!dragMoved && e.target === canvas) {
+    pickAgentAt(e.clientX, e.clientY);
+  }
+});
+vp.addEventListener('wheel', e => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
+  cam.zoom = Math.max(0.35, Math.min(2.6, cam.zoom * factor));
+}, { passive: false });
+
+mini.addEventListener('click', e => {
+  const r = mini.getBoundingClientRect();
+  cam.x = ((e.clientX - r.left) / r.width) * MAP_W;
+  cam.y = ((e.clientY - r.top) / r.height) * MAP_H;
+  followAgent = false; updateFollowBtn();
+});
+
+function screenToWorld(sx, sy) {
+  return {
+    x: cam.x + (sx - window.innerWidth / 2) / cam.zoom,
+    y: cam.y + (sy - window.innerHeight / 2) / cam.zoom,
+  };
+}
+
+function pickAgentAt(sx, sy) {
+  if (!state) return;
+  const w = screenToWorld(sx, sy);
+  let best = null, bestD = 36;
+  for (const a of state.agents) {
+    const p = smoothPos[a.name] || { x: a.x * TILE + 16, y: a.y * TILE + 16 };
+    const d = Math.hypot(p.x - w.x, p.y - w.y);
+    if (d < bestD) { bestD = d; best = a.name; }
+  }
+  if (best) selectAgent(best, true);
+}
+
+async function selectAgent(name, center = false) {
+  selectedAgent = name;
+  activeTab = 'agent';
+  lastInterviewReply = null;
+  drawerOpen = true;
+  document.getElementById('drawer').classList.remove('hidden');
+  document.getElementById('btn-drawer').classList.add('active');
+  updateTabs();
+  if (center && state) {
+    const a = state.agents.find(x => x.name === name);
+    if (a) { cam.x = a.x * TILE + 16; cam.y = a.y * TILE + 16; cam.zoom = Math.max(cam.zoom, 1.35); }
+  }
+  await fetchAgentDetail();
+  renderDrawer();
+}
+
+async function fetchAgentDetail() {
+  if (!selectedAgent) return;
+  try {
+    const r = await fetch('/api/agent/' + encodeURIComponent(selectedAgent));
+    if (r.ok) selectedDetail = await r.json();
+  } catch (_) {}
+}
+
+// Controls
+async function postControl(body) {
+  await fetch('/api/control', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  await pollState();
+}
+
+document.getElementById('btn-pause').onclick = () => state && postControl({ paused: !state.paused });
+document.querySelectorAll('[data-speed]').forEach(b => b.onclick = () => postControl({ speed: Number(b.dataset.speed), paused: false }));
+document.querySelectorAll('[data-agents]').forEach(b => b.onclick = () => postControl({ agent_count: Number(b.dataset.agents) }));
+document.getElementById('btn-zin').onclick = () => cam.zoom = Math.min(2.6, cam.zoom * 1.25);
+document.getElementById('btn-zout').onclick = () => cam.zoom = Math.max(0.35, cam.zoom / 1.25);
+document.getElementById('btn-center').onclick = () => { cam.x = 72 * TILE; cam.y = 36 * TILE; cam.zoom = 0.72; followAgent = false; updateFollowBtn(); };
+document.getElementById('btn-drawer').onclick = () => {
+  drawerOpen = !drawerOpen;
+  document.getElementById('drawer').classList.toggle('hidden', !drawerOpen);
+  document.getElementById('btn-drawer').classList.toggle('active', drawerOpen);
+};
+document.getElementById('tab-town').onclick = () => { activeTab = 'town'; updateTabs(); renderDrawer(); };
+document.getElementById('tab-agent').onclick = () => { activeTab = 'agent'; updateTabs(); renderDrawer(); };
+document.getElementById('btn-follow').onclick = () => { if (selectedAgent) { followAgent = !followAgent; updateFollowBtn(); } };
+
+function updateTabs() {
+  document.getElementById('tab-town').classList.toggle('active', activeTab === 'town');
+  document.getElementById('tab-agent').classList.toggle('active', activeTab === 'agent');
+}
+function updateFollowBtn() {
+  document.getElementById('btn-follow').classList.toggle('active', followAgent);
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderDrawer() {
+  const body = document.getElementById('drawer-body');
+  if (!state) { body.innerHTML = '<div class="row">Connecting to Tinyville…</div>'; return; }
+
+  if (activeTab === 'agent' && selectedDetail) {
+    const d = selectedDetail;
+    const convHtml = d.conversation ? `
+      <div>
+        <div class="section-title">Live Conversation <span class="badge ${d.conversation.source === 'llm' ? 'llm' : ''}">${esc(d.conversation.source)}</span></div>
+        <div class="list">
+          ${d.conversation.turns.map(t => `<div class="row"><strong>${esc(t.speaker.split(' ')[0])}:</strong> ${esc(t.text)}</div>`).join('')}
+        </div>
+      </div>` : '';
+
+    const planHtml = d.plan.map(b => `
+      <div class="row">
+        <div class="meta"><span>${esc(b.time)} · ${esc(b.sector)}</span><span class="badge ${esc(b.source)}">${esc(b.source)}</span></div>
+        <div>${esc(b.emoji)} ${esc(b.activity)}</div>
+      </div>`).join('');
+
+    const memHtml = d.memories.slice(0, 10).map(m => `
+      <div class="row">
+        <div class="meta"><span class="badge ${esc(m.kind)}">${esc(m.kind)}</span><span>imp ${m.importance}/10</span></div>
+        <div>${esc(m.description)}</div>
+      </div>`).join('');
+
+    const replyHtml = lastInterviewReply ? `<div class="reply-box"><strong>${esc(d.first_name)}:</strong> ${esc(lastInterviewReply.reply)} <span class="badge ${lastInterviewReply.source==='llm'?'llm':''}">${esc(lastInterviewReply.source)}</span></div>` : '';
+
+    body.innerHTML = `
+      <div class="agent-header">
+        <img class="portrait" src="/assets/characters/profile/${esc(d.sprite)}" alt="${esc(d.name)}">
+        <div>
+          <div class="agent-name">${esc(d.name)}</div>
+          <div class="agent-sub">Age ${d.age} · ${esc(d.innate)}</div>
+          <div class="agent-sub">At ${esc(d.sector)} ${d.attending_party ? '· 🎉 Party guest' : ''}</div>
+        </div>
+      </div>
+      <div class="status-box">${esc(d.emoji)} <strong>${esc(d.activity)}</strong></div>
+      <div>
+        <div class="section-title">Ask or Whisper</div>
+        <div class="input-row">
+          <input id="inp-msg" placeholder="Ask a question or whisper a rumor…">
+          <button class="btn active" id="btn-ask">Ask</button>
+          <button class="btn" id="btn-whisper">Whisper</button>
+        </div>
+        ${replyHtml}
+      </div>
+      ${convHtml}
+      <div><div class="section-title">Today's Plan</div><div class="list">${planHtml}</div></div>
+      <div><div class="section-title">Memory Stream</div><div class="list">${memHtml}</div></div>
+    `;
+
+    document.getElementById('btn-ask').onclick = async () => {
+      const q = document.getElementById('inp-msg').value.trim();
+      if (!q) return;
+      document.getElementById('btn-ask').textContent = '…';
+      const r = await fetch('/api/interview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent: d.name, question: q }) });
+      if (r.ok) lastInterviewReply = await r.json();
+      renderDrawer();
+    };
+    document.getElementById('btn-whisper').onclick = async () => {
+      const t = document.getElementById('inp-msg').value.trim();
+      if (!t) return;
+      await fetch('/api/whisper', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent: d.name, text: t }) });
+      await fetchAgentDetail();
+      renderDrawer();
+    };
+    return;
+  }
+
+  // Town tab
+  const spreadHtml = (state.spread || []).map(s => {
+    const pct = Math.round((s.count / Math.max(1, s.total)) * 100);
+    return `
+      <div class="row">
+        <div class="meta"><strong>${esc(s.label)}</strong><span>${s.count} / ${s.total} (${pct}%)</span></div>
+        <div class="spread-bar"><div class="spread-fill" style="width:${pct}%"></div></div>
+      </div>`;
+  }).join('');
+
+  const chipsHtml = state.agents.map(a => `
+    <button class="chip ${a.name===selectedAgent?'selected':''} ${a.attending_party?'party':''}" data-pick="${esc(a.name)}">
+      ${esc(a.emoji)} ${esc(a.first_name)}
+    </button>`).join('');
+
+  const feedHtml = (state.feed || []).slice(0, 14).map(f => `
+    <div class="row">
+      <div class="meta"><span class="badge ${esc(f.kind)}">${esc(f.kind)}</span><span>${esc(f.time)}</span></div>
+      <div>${esc(f.text)}</div>
+    </div>`).join('');
+
+  body.innerHTML = `
+    <div><div class="section-title">Information Spread</div><div class="list">${spreadHtml}</div></div>
+    <div><div class="section-title">Residents (click to inspect)</div><div class="chips">${chipsHtml}</div></div>
+    <div><div class="section-title">Live Town Feed</div><div class="list">${feedHtml}</div></div>
+  `;
+  body.querySelectorAll('[data-pick]').forEach(el => {
+    el.onclick = () => selectAgent(el.dataset.pick, true);
+  });
+}
+
+function updateHud() {
+  if (!state) return;
+  document.getElementById('clock').textContent = `Day ${state.day} · ${state.datetime}`;
+  document.getElementById('btn-pause').textContent = state.paused ? '▶' : '⏸';
+  document.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('active', !state.paused && Number(b.dataset.speed) === state.speed));
+  document.querySelectorAll('[data-agents]').forEach(b => b.classList.toggle('active', Number(b.dataset.agents) === state.agent_count));
+
+  const llm = state.llm || {};
+  const dot = document.getElementById('llm-dot');
+  dot.className = 'dot ' + (llm.healthy ? 'ok' : (llm.enabled ? 'warn' : ''));
+  const lbl = llm.healthy
+    ? `${llm.model} · ${llm.calls_per_sim_hour}/hr · ${llm.avg_latency_s}s`
+    : (llm.enabled ? 'LLM warming… (rules active)' : 'Rules mode');
+  document.getElementById('llm-label').textContent = lbl;
+}
+
+async function pollState() {
+  try {
+    const r = await fetch('/api/state');
+    if (!r.ok) return;
+    state = await r.json();
+    updateHud();
+    if (activeTab === 'agent' && selectedAgent) await fetchAgentDetail();
+    // Don't clobber input focus
+    if (document.activeElement?.id !== 'inp-msg') renderDrawer();
+  } catch (_) {}
+}
+
+// 60fps render loop
+const DIR_ROW = { down: 0, left: 1, right: 2, up: 3 };
+let tick = 0;
+
+function draw() {
+  tick++;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  ctx.fillStyle = '#121614';
+  ctx.fillRect(0, 0, vw, vh);
+
+  if (state && followAgent && selectedAgent) {
+    const p = smoothPos[selectedAgent];
+    if (p) { cam.x += (p.x - cam.x) * 0.12; cam.y += (p.y - cam.y) * 0.12; }
+  }
+
+  ctx.save();
+  ctx.translate(vw / 2, vh / 2);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-cam.x, -cam.y);
+
+  if (bgImg.complete && bgImg.naturalWidth) {
+    ctx.drawImage(bgImg, 0, 0);
+  }
+
+  // Draw agents sorted by Y
+  if (state) {
+    const sorted = [...state.agents].sort((a, b) => a.y - b.y);
+    for (const a of sorted) {
+      const tx = a.x * TILE + 16, ty = a.y * TILE + 16;
+      let p = smoothPos[a.name];
+      if (!p) { p = { x: tx, y: ty, moving: false }; smoothPos[a.name] = p; }
+      const dx = tx - p.x, dy = ty - p.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 160) { p.x = tx; p.y = ty; p.moving = false; }
+      else if (dist > 0.6) { p.x += dx * 0.18; p.y += dy * 0.18; p.moving = true; }
+      else { p.moving = false; }
+
+      const sp = getSprite(a.sprite);
+      const row = DIR_ROW[a.facing] ?? 0;
+      const col = p.moving ? (Math.floor(tick / 10) % 3) : 1;
+
+      if (a.name === selectedAgent) {
+        ctx.strokeStyle = '#7be082';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.ellipse(p.x, p.y + 12, 16, 8, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      if (sp.complete && sp.naturalWidth) {
+        ctx.drawImage(sp, col * 32, row * 32, 32, 32, p.x - 18, p.y - 22, 36, 36);
+      } else {
+        ctx.fillStyle = '#7be082';
+        ctx.beginPath(); ctx.arc(p.x, p.y, 10, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  }
+
+  // Foreground roofs & trees over characters
+  if (fgImg.complete && fgImg.naturalWidth) {
+    ctx.drawImage(fgImg, 0, 0);
+  }
+
+  // Subtle day/night atmosphere
+  if (state) {
+    const h = state.hour;
+    let tint = null;
+    if (h >= 21 || h < 5.5) tint = 'rgba(14, 22, 48, 0.34)';
+    else if (h >= 18.5 && h < 21) tint = 'rgba(70, 38, 26, 0.16)';
+    else if (h >= 5.5 && h < 7) tint = 'rgba(52, 44, 70, 0.14)';
+    if (tint) { ctx.fillStyle = tint; ctx.fillRect(0, 0, MAP_W, MAP_H); }
+  }
+
+  // Landmark labels at medium/wide zoom
+  if (cam.zoom <= 1.25 && meta.sectors) {
+    ctx.font = '700 13px sans-serif';
+    ctx.textAlign = 'center';
+    for (const s of meta.sectors) {
+      if (!/Cafe|Pub|Park|College|Market|Supply/i.test(s.name)) continue;
+      const lx = s.x * TILE, ly = s.y * TILE;
+      ctx.fillStyle = 'rgba(12, 16, 14, 0.72)';
+      const tw = ctx.measureText(s.name).width + 12;
+      ctx.fillRect(lx - tw / 2, ly - 11, tw, 18);
+      ctx.fillStyle = '#d7e7d9';
+      ctx.fillText(s.name, lx, ly + 2);
+    }
+  }
+
+  // Floating emoji + name pills & speech bubbles
+  if (state) {
+    ctx.textAlign = 'center';
+    for (const a of state.agents) {
+      const p = smoothPos[a.name];
+      if (!p) continue;
+      const label = cam.zoom >= 1.25
+        ? `${a.emoji} ${a.first_name}: ${a.activity.slice(0, 22)}`
+        : `${a.emoji} ${a.first_name}`;
+      ctx.font = '600 11px sans-serif';
+      const w = ctx.measureText(label).width + 12;
+      const bx = p.x - w / 2, by = p.y - 42;
+      ctx.fillStyle = a.name === selectedAgent ? 'rgba(20, 46, 26, 0.92)' : 'rgba(16, 21, 19, 0.84)';
+      ctx.strokeStyle = a.attending_party ? 'rgba(244,143,177,0.8)' : 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.roundRect(bx, by, w, 18, 6); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#f2f7f2';
+      ctx.fillText(label, p.x, by + 12.5);
+
+      if (a.speech) {
+        const txt = a.speech.length > 52 ? a.speech.slice(0, 51) + '…' : a.speech;
+        ctx.font = '600 11px sans-serif';
+        const sw = ctx.measureText(txt).width + 16;
+        const sx = p.x - sw / 2, sy = by - 24;
+        ctx.fillStyle = 'rgba(255, 252, 240, 0.95)';
+        ctx.strokeStyle = '#303832';
+        ctx.beginPath(); ctx.roundRect(sx, sy, sw, 20, 8); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#18201a';
+        ctx.fillText(txt, p.x, sy + 13.5);
+      }
+    }
+  }
+
+  ctx.restore();
+
+  // Minimap
+  if (miniImg.complete && miniImg.naturalWidth) {
+    mctx.drawImage(miniImg, 0, 0, mini.width, mini.height);
+    const sx = mini.width / MAP_W, sy = mini.height / MAP_H;
+    if (state) {
+      for (const a of state.agents) {
+        mctx.fillStyle = a.name === selectedAgent ? '#7be082' : (a.chatting_with ? '#f6c465' : '#ffffff');
+        mctx.fillRect(a.x * TILE * sx - 1.5, a.y * TILE * sy - 1.5, 3.5, 3.5);
+      }
+    }
+    const rx = (cam.x - vw / (2 * cam.zoom)) * sx;
+    const ry = (cam.y - vh / (2 * cam.zoom)) * sy;
+    const rw = (vw / cam.zoom) * sx;
+    const rh = (vh / cam.zoom) * sy;
+    mctx.strokeStyle = '#7be082';
+    mctx.lineWidth = 1.5;
+    mctx.strokeRect(rx, ry, rw, rh);
+  }
+
+  requestAnimationFrame(draw);
+}
+
+if (!drawerOpen) { document.getElementById('drawer').classList.add('hidden'); document.getElementById('btn-drawer').classList.remove('active'); }
+(async function init() {
+  try { meta = await (await fetch('/api/meta')).json(); } catch (_) {}
+  await pollState();
+  setInterval(pollState, 900);
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
