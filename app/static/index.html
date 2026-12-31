@@ -621,15 +621,25 @@ function draw() {
       ctx.fillText(label, p.x, by + 12.5);
 
       if (a.speech) {
-        const txt = a.speech.length > 52 ? a.speech.slice(0, 51) + '…' : a.speech;
+        // Wrap longer generated lines onto a second line instead of cutting them off.
+        const lines = [];
+        let rest = a.speech;
+        while (rest.length > 52 && lines.length < 1) {
+          let cut = rest.lastIndexOf(' ', 52);
+          if (cut < 20) cut = 52;
+          lines.push(rest.slice(0, cut));
+          rest = rest.slice(cut).trim();
+        }
+        lines.push(rest.length > 52 ? rest.slice(0, 51) + '…' : rest);
         ctx.font = '600 11px sans-serif';
-        const sw = ctx.measureText(txt).width + 16;
-        const sx = p.x - sw / 2, sy = by - 24;
+        const sw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 16;
+        const sh = 20 + (lines.length - 1) * 14;
+        const sx = p.x - sw / 2, sy = by - 4 - sh;
         ctx.fillStyle = 'rgba(255, 252, 240, 0.95)';
         ctx.strokeStyle = '#303832';
-        ctx.beginPath(); ctx.roundRect(sx, sy, sw, 20, 8); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(sx, sy, sw, sh, 8); ctx.fill(); ctx.stroke();
         ctx.fillStyle = '#18201a';
-        ctx.fillText(txt, p.x, sy + 13.5);
+        lines.forEach((l, i) => ctx.fillText(l, p.x, sy + 13.5 + i * 14));
       }
     }
   }
