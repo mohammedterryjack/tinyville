@@ -58,18 +58,29 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
             llm_s = self.sim.llm.stats()
             self.sim.llm.check_health()
             llm_s["healthy"] = self.sim.llm.healthy
+            llm_s.update(self.sim.plan_metrics())
+            llm_s["conversations"] = dict(self.sim.conv_counts)
             self._send_json({
                 "status": "ok",
                 "app": "tinyville",
+                "version": "0.2",
                 "sim_min": self.sim.sim_min,
+                "day": self.sim._day() + 1,
+                "speed": self.sim.speed,
                 "agent_count": self.sim.agent_count,
                 "llm": llm_s,
+                "spread": [{"label": x["label"], "count": x["count"], "total": x["total"]} for x in self.sim.spread_metrics()],
+                "perf": self.sim.perf_metrics(),
+                "memory": self.sim.memory_metrics(),
                 "embedder": self.sim.embedder.backend,
             })
             return
 
         if path == "/api/state":
-            self._send_json(self.sim.snapshot())
+            if "compact=1" in (parsed.query or ""):
+                self._send_json(self.sim.compact_state())
+            else:
+                self._send_json(self.sim.snapshot())
             return
 
         if path == "/api/meta":

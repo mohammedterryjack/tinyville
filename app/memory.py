@@ -107,6 +107,11 @@ class MemoryStream:
         self._next_id = 1
         self.importance_accumulator = 0
 
+    @staticmethod
+    def _story(n: "MemoryNode") -> bool:
+        low = n.description.lower()
+        return ("valentine" in low and "party" in low) or ("sam" in low and "mayor" in low)
+
     def add(
         self,
         description: str,
@@ -135,7 +140,7 @@ class MemoryStream:
             self.importance_accumulator += imp
         if len(self.nodes) > self.max_nodes:
             # Keep thoughts & high-importance memories, drop oldest low-importance routine events
-            keep = sorted(self.nodes, key=lambda n: (n.kind == "thought", n.importance >= 6, n.created_min))
+            keep = sorted(self.nodes, key=lambda n: (self._story(n), n.kind == "thought", n.importance >= 6, n.created_min))
             self.nodes = sorted(keep[-self.max_nodes :], key=lambda n: n.node_id)
         return node
 

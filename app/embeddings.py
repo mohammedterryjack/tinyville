@@ -112,9 +112,9 @@ class LocalEmbedder:
             vec = self._embed_hash(key)
 
         with self._lock:
-            if len(self._cache) > 8192:
+            if len(self._cache) > 2048:
                 # Evict oldest quarter
-                for k in list(self._cache.keys())[:2048]:
+                for k in list(self._cache.keys())[:512]:
                     self._cache.pop(k, None)
             self._cache[key] = vec
         return vec

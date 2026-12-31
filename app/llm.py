@@ -1,19 +1,28 @@
-"""Local llama.cpp client with grammar-constrained JSON and async priority queue.
+"""Local llama.cpp client with grammar-constrained JSON and a bounded, priority-aware async queue.
 
 Designed for Qwen3-1.7B Q4_K_M on Jetson Orin Nano 8GB (llama-server CUDA).
 Disables Qwen3 thinking tokens, enables prompt prefix caching, and never blocks
 the simulation loop.
+
+Queue rules (v0.2 LLM budget redesign):
+  * lower priority number = served first:
+      0 interview (player, synchronous, never queued)
+      1 daily intent (batched, several agents per call)
+      2 info-spreading conversation
+      3 nightly reflection (off by default)
+  * bounded depth (LLM_QUEUE_MAX, default 8) and per-type caps
+  * stale jobs are dropped before they run (e.g. a conversation that already ended,
+    an intent for a past day) and counted
+  * optional per-type token bucket so one type cannot monopolise the slots
 """
 from __future__ import annotations
 
 import heapq
 import json
 import os
-import queue
 import re
 import threading
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -24,27 +33,21 @@ except Exception:
     json_repair = None
 
 
-DAILY_PLAN_SCHEMA = {
+# Stable shared system prefix: identical for every call type so llama.cpp's
+# prompt cache / slot prefix reuse hits on every request.
+SYSTEM_PREFIX = "You are the narrator of Smallville, a small town. Reply with one compact JSON object only."
+
+INTENT_SCHEMA = {
     "type": "object",
     "properties": {
-        "blocks": {
+        "intents": {
             "type": "array",
-            "minItems": 4,
-            "maxItems": 8,
-            "items": {
-                "type": "object",
-                "properties": {
-                    "hour": {"type": "integer", "minimum": 5, "maximum": 23},
-                    "duration_min": {"type": "integer", "minimum": 30, "maximum": 360},
-                    "sector": {"type": "string"},
-                    "activity": {"type": "string"},
-                    "emoji": {"type": "string"},
-                },
-                "required": ["hour", "duration_min", "sector", "activity", "emoji"],
-            },
+            "minItems": 1,
+            "maxItems": 6,
+            "items": {"type": "string", "maxLength": 90},
         }
     },
-    "required": ["blocks"],
+    "required": ["intents"],
 }
 
 CONVERSATION_SCHEMA = {
@@ -53,51 +56,35 @@ CONVERSATION_SCHEMA = {
         "turns": {
             "type": "array",
             "minItems": 2,
-            "maxItems": 4,
-            "items": {
-                "type": "object",
-                "properties": {
-                    "speaker": {"type": "string"},
-                    "text": {"type": "string"},
-                },
-                "required": ["speaker", "text"],
-            },
-        },
-        "summary": {"type": "string"},
-        "shared_event": {"type": "string"},
+            "maxItems": 3,
+            "items": {"type": "string", "maxLength": 140},
+        }
     },
-    "required": ["turns", "summary", "shared_event"],
+    "required": ["turns"],
 }
 
 REFLECTION_SCHEMA = {
     "type": "object",
-    "properties": {
-        "insights": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 2,
-            "items": {"type": "string"},
-        }
-    },
-    "required": ["insights"],
+    "properties": {"insight": {"type": "string", "maxLength": 140}},
+    "required": ["insight"],
 }
 
 INTERVIEW_SCHEMA = {
     "type": "object",
-    "properties": {
-        "reply": {"type": "string"},
-    },
+    "properties": {"reply": {"type": "string", "maxLength": 220}},
     "required": ["reply"],
 }
+
+# Kept for backwards compatibility with older imports/tests.
+DAILY_PLAN_SCHEMA = INTENT_SCHEMA
 
 
 def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
     text = raw.strip()
-    # Strip any accidental think block
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
-        text = re.sub(r"\n?```$", "", text).strip()
+        text = re.sub(r"^\`\`\`[a-zA-Z]*\n?", "", text)
+        text = re.sub(r"\n?\`\`\`$", "", text).strip()
     try:
         obj = json.loads(text)
         if isinstance(obj, dict):
@@ -111,7 +98,6 @@ def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
                 return obj
         except Exception:
             pass
-    # Fallback: locate first { ... }
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
@@ -136,6 +122,30 @@ class _LLMJob:
     schema: Dict[str, Any] = field(compare=False)
     max_tokens: int = field(compare=False)
     callback: Callable[[Optional[Dict[str, Any]]], None] = field(compare=False)
+    stale: Optional[Callable[[], bool]] = field(compare=False, default=None)
+    on_drop: Optional[Callable[[str], None]] = field(compare=False, default=None)
+    enqueued_at: float = field(compare=False, default=0.0)
+
+
+class _Bucket:
+    """Token bucket measured in real seconds."""
+
+    def __init__(self, per_min: float, burst: float):
+        self.rate = max(0.0, per_min) / 60.0
+        self.burst = max(1.0, burst)
+        self.tokens = self.burst
+        self.t = time.monotonic()
+
+    def allow(self) -> bool:
+        if self.rate <= 0:
+            return True
+        now = time.monotonic()
+        self.tokens = min(self.burst, self.tokens + (now - self.t) * self.rate)
+        self.t = now
+        if self.tokens >= 1.0:
+            self.tokens -= 1.0
+            return True
+        return False
 
 
 class LocalLLMClient:
@@ -148,19 +158,31 @@ class LocalLLMClient:
     ):
         self.base_url = (base_url or os.environ.get("LLAMA_URL", "http://127.0.0.1:8092")).rstrip("/")
         self.model_name = model_name or os.environ.get("LLM_MODEL_NAME", "Qwen3-1.7B-Q4_K_M")
-        self.workers = workers or int(os.environ.get("LLM_WORKERS", "2"))
+        self.workers = workers or int(os.environ.get("LLM_WORKERS", os.environ.get("LLAMA_PARALLEL", "2")))
         self.enabled = enabled and os.environ.get("LLM_DISABLED", "0") != "1"
         self.timeout_s = float(os.environ.get("LLM_TIMEOUT_S", "45"))
+        self.queue_max = int(os.environ.get("LLM_QUEUE_MAX", "8"))
+        self.type_caps: Dict[str, int] = {
+            "daily_intent": int(os.environ.get("LLM_CAP_INTENT", "5")),
+            "conversation": int(os.environ.get("LLM_CAP_CONV", "3")),
+            "reflection": int(os.environ.get("LLM_CAP_REFLECT", "1")),
+        }
+        # Per-type real-time rate limits (calls/minute). 0 disables the limit.
+        self.buckets: Dict[str, _Bucket] = {
+            "conversation": _Bucket(float(os.environ.get("LLM_CONV_PER_MIN", "8")), 3),
+            "reflection": _Bucket(float(os.environ.get("LLM_REFLECT_PER_MIN", "2")), 1),
+        }
 
         self._lock = threading.Lock()
         self._pq: List[_LLMJob] = []
-        self._pending_keys: set[str] = set()
+        self._pending_keys: set = set()
         self._seq = 0
         self._cond = threading.Condition(self._lock)
         self._stop = False
         self._threads: List[threading.Thread] = []
+        self._running = 0
 
-        # Live telemetry
+        # Telemetry
         self.healthy = False
         self.last_health_check = 0.0
         self.total_calls = 0
@@ -169,7 +191,15 @@ class LocalLLMClient:
         self.total_latency_s = 0.0
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
-        self.calls_by_type: Dict[str, int] = {"daily_plan": 0, "conversation": 0, "reflection": 0, "interview": 0}
+        self.cached_prompt_tokens = 0
+        self.calls_by_type: Dict[str, int] = {
+            "daily_intent": 0, "conversation": 0, "reflection": 0, "interview": 0,
+        }
+        self.latency_by_type: Dict[str, float] = {}
+        self.completion_tokens_by_type: Dict[str, int] = {}
+        self.dropped: Dict[str, int] = {"stale": 0, "queue_full": 0, "type_cap": 0, "rate_limit": 0, "duplicate": 0}
+        self.max_queue_depth = 0
+        self.interview_lock = threading.Semaphore(1)
 
         if self.enabled:
             self.check_health(force=True)
@@ -204,6 +234,45 @@ class LocalLLMClient:
         with self._lock:
             return len(self._pq)
 
+    def queued_of_type(self, job_type: str) -> int:
+        with self._lock:
+            return sum(1 for j in self._pq if j.job_type == job_type)
+
+    def _drop_locked(self, job: _LLMJob, reason: str) -> None:
+        self._pending_keys.discard(job.job_key)
+        self.dropped[reason] = self.dropped.get(reason, 0) + 1
+
+    def sweep_stale(self) -> int:
+        """Drop queued jobs whose stale() predicate is true. Cheap; called from the sim tick."""
+        dropped: List[_LLMJob] = []
+        with self._lock:
+            if not self._pq:
+                return 0
+            keep: List[_LLMJob] = []
+            for j in self._pq:
+                if j.stale is not None:
+                    try:
+                        is_stale = j.stale()
+                    except Exception:
+                        is_stale = False
+                else:
+                    is_stale = False
+                if is_stale:
+                    dropped.append(j)
+                    self._drop_locked(j, "stale")
+                else:
+                    keep.append(j)
+            if dropped:
+                heapq.heapify(keep)
+                self._pq = keep
+        for j in dropped:
+            if j.on_drop:
+                try:
+                    j.on_drop("stale")
+                except Exception:
+                    pass
+        return len(dropped)
+
     def enqueue(
         self,
         priority: int,
@@ -215,31 +284,65 @@ class LocalLLMClient:
         schema: Dict[str, Any],
         max_tokens: int,
         callback: Callable[[Optional[Dict[str, Any]]], None],
+        stale: Optional[Callable[[], bool]] = None,
+        on_drop: Optional[Callable[[str], None]] = None,
     ) -> bool:
         if not self.enabled:
             return False
+        reason = ""
+        evicted: Optional[_LLMJob] = None
         with self._cond:
-            if job_key in self._pending_keys or len(self._pq) >= 24:
+            if job_key in self._pending_keys:
+                self.dropped["duplicate"] += 1
                 return False
-            self._seq += 1
-            self._pending_keys.add(job_key)
-            heapq.heappush(
-                self._pq,
-                _LLMJob(
-                    priority=priority,
-                    seq=self._seq,
-                    job_key=job_key,
-                    job_type=job_type,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    schema_name=schema_name,
-                    schema=schema,
-                    max_tokens=max_tokens,
-                    callback=callback,
-                ),
-            )
-            self._cond.notify()
-            return True
+            cap = self.type_caps.get(job_type)
+            if cap is not None and sum(1 for j in self._pq if j.job_type == job_type) >= cap:
+                reason = "type_cap"
+            elif len(self._pq) >= self.queue_max:
+                # A higher-priority job may evict the lowest-priority queued job.
+                worst = max(self._pq, key=lambda j: (j.priority, j.seq))
+                if worst.priority > priority:
+                    evicted = worst
+                    self._pq.remove(worst)
+                    heapq.heapify(self._pq)
+                    self._drop_locked(worst, "queue_full")
+                else:
+                    reason = "queue_full"
+            if not reason:
+                bucket = self.buckets.get(job_type)
+                if bucket is not None and not bucket.allow():
+                    reason = "rate_limit"
+            if reason:
+                self.dropped[reason] = self.dropped.get(reason, 0) + 1
+            else:
+                self._seq += 1
+                self._pending_keys.add(job_key)
+                heapq.heappush(
+                    self._pq,
+                    _LLMJob(
+                        priority=priority,
+                        seq=self._seq,
+                        job_key=job_key,
+                        job_type=job_type,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        schema_name=schema_name,
+                        schema=schema,
+                        max_tokens=max_tokens,
+                        callback=callback,
+                        stale=stale,
+                        on_drop=on_drop,
+                        enqueued_at=time.monotonic(),
+                    ),
+                )
+                self.max_queue_depth = max(self.max_queue_depth, len(self._pq))
+                self._cond.notify()
+        if evicted is not None and evicted.on_drop:
+            try:
+                evicted.on_drop("queue_full")
+            except Exception:
+                pass
+        return not reason
 
     def call_sync(
         self,
@@ -248,8 +351,8 @@ class LocalLLMClient:
         user_prompt: str,
         schema_name: str,
         schema: Dict[str, Any],
-        max_tokens: int = 320,
-        temperature: float = 0.65,
+        max_tokens: int = 120,
+        temperature: float = 0.7,
     ) -> Optional[Dict[str, Any]]:
         if not self.enabled:
             return None
@@ -259,7 +362,7 @@ class LocalLLMClient:
             "model": self.model_name,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "/no_think " + user_prompt},
+                {"role": "user", "content": user_prompt + " /no_think"},
             ],
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -267,11 +370,7 @@ class LocalLLMClient:
             "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name,
-                    "strict": True,
-                    "schema": schema,
-                },
+                "json_schema": {"name": schema_name, "strict": True, "schema": schema},
             },
         }
         t0 = time.time()
@@ -291,8 +390,13 @@ class LocalLLMClient:
                 self.total_calls += 1
                 self.calls_by_type[job_type] = self.calls_by_type.get(job_type, 0) + 1
                 self.total_latency_s += dt
-                self.total_prompt_tokens += int(usage.get("prompt_tokens", 0))
-                self.total_completion_tokens += int(usage.get("completion_tokens", 0))
+                self.latency_by_type[job_type] = self.latency_by_type.get(job_type, 0.0) + dt
+                pt = int(usage.get("prompt_tokens", 0))
+                ct = int(usage.get("completion_tokens", 0))
+                self.total_prompt_tokens += pt
+                self.total_completion_tokens += ct
+                self.completion_tokens_by_type[job_type] = self.completion_tokens_by_type.get(job_type, 0) + ct
+                self.cached_prompt_tokens += int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
                 if parsed is not None:
                     self.valid_json_calls += 1
                 else:
@@ -302,7 +406,6 @@ class LocalLLMClient:
             with self._lock:
                 self.total_calls += 1
                 self.failed_calls += 1
-                self.healthy = False
             return None
 
     def _worker_loop(self) -> None:
@@ -313,6 +416,20 @@ class LocalLLMClient:
                 if self._stop:
                     return
                 job = heapq.heappop(self._pq)
+            if job.stale is not None:
+                try:
+                    is_stale = job.stale()
+                except Exception:
+                    is_stale = False
+                if is_stale:
+                    with self._lock:
+                        self._drop_locked(job, "stale")
+                    if job.on_drop:
+                        try:
+                            job.on_drop("stale")
+                        except Exception:
+                            pass
+                    continue
             try:
                 res = self.call_sync(
                     job_type=job.job_type,
@@ -323,6 +440,8 @@ class LocalLLMClient:
                     max_tokens=job.max_tokens,
                 )
                 job.callback(res)
+            except Exception:
+                pass
             finally:
                 with self._lock:
                     self._pending_keys.discard(job.job_key)
@@ -331,18 +450,155 @@ class LocalLLMClient:
         with self._lock:
             avg_lat = (self.total_latency_s / self.total_calls) if self.total_calls else 0.0
             valid_rate = (self.valid_json_calls / self.total_calls) if self.total_calls else 1.0
+            by_type_latency = {
+                k: round(self.latency_by_type.get(k, 0.0) / v, 2) for k, v in self.calls_by_type.items() if v
+            }
+            queued_by_type: Dict[str, int] = {}
+            for j in self._pq:
+                queued_by_type[j.job_type] = queued_by_type.get(j.job_type, 0) + 1
             return {
                 "enabled": self.enabled,
                 "healthy": self.healthy,
                 "model": self.model_name,
                 "url": self.base_url,
+                "workers": self.workers,
                 "queue_depth": len(self._pq),
+                "queue_max": self.queue_max,
+                "max_queue_depth": self.max_queue_depth,
+                "queued_by_type": queued_by_type,
                 "total_calls": self.total_calls,
                 "valid_json_calls": self.valid_json_calls,
                 "failed_calls": self.failed_calls,
                 "valid_json_rate": round(valid_rate, 4),
                 "avg_latency_s": round(avg_lat, 2),
+                "avg_latency_by_type_s": by_type_latency,
                 "prompt_tokens": self.total_prompt_tokens,
+                "cached_prompt_tokens": self.cached_prompt_tokens,
                 "completion_tokens": self.total_completion_tokens,
                 "calls_by_type": dict(self.calls_by_type),
+                "dropped": dict(self.dropped),
+                "dropped_total": sum(self.dropped.values()),
             }
+
+
+class RoutedLLM:
+    """GPU model (Qwen3-1.7B) plus an optional small CPU model (Qwen3-0.6B, -ngl 0).
+
+    Enabled with CPU_LLM=on. Short jobs (daily_intent, reflection) go to the CPU
+    model so the GPU slots stay free for news conversations and player interviews.
+    If the CPU server is not healthy, those jobs fall back to the GPU model.
+    Exposes the same interface as LocalLLMClient, so the simulation is unchanged.
+    """
+
+    CPU_TYPES_DEFAULT = "daily_intent,reflection"
+
+    def __init__(self, gpu: LocalLLMClient, cpu: Optional[LocalLLMClient] = None):
+        self.gpu = gpu
+        self.cpu = cpu
+        types = os.environ.get("CPU_LLM_TYPES", self.CPU_TYPES_DEFAULT)
+        self.cpu_types = {t.strip() for t in types.split(",") if t.strip()}
+        self.routed_to_cpu: Dict[str, int] = {}
+        self.cpu_fallback: Dict[str, int] = {}
+
+    # --- attributes the rest of the app reads -------------------------------
+    @property
+    def enabled(self) -> bool:
+        return self.gpu.enabled
+
+    @property
+    def healthy(self) -> bool:
+        return self.gpu.healthy
+
+    @property
+    def base_url(self) -> str:
+        return self.gpu.base_url
+
+    @property
+    def model_name(self) -> str:
+        return self.gpu.model_name
+
+    def _cpu_ok(self) -> bool:
+        return self.cpu is not None and self.cpu.enabled and self.cpu.check_health()
+
+    def _pick(self, job_type: str) -> LocalLLMClient:
+        if job_type in self.cpu_types and self.cpu is not None:
+            if self._cpu_ok():
+                self.routed_to_cpu[job_type] = self.routed_to_cpu.get(job_type, 0) + 1
+                return self.cpu
+            self.cpu_fallback[job_type] = self.cpu_fallback.get(job_type, 0) + 1
+        return self.gpu
+
+    def check_health(self, force: bool = False) -> bool:
+        return self.gpu.check_health(force=force)
+
+    def enqueue(self, *args: Any, **kwargs: Any) -> bool:
+        job_type = kwargs.get("job_type") if "job_type" in kwargs else (args[2] if len(args) > 2 else "")
+        return self._pick(str(job_type)).enqueue(*args, **kwargs)
+
+    def call_sync(self, *args: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        job_type = kwargs.get("job_type") if "job_type" in kwargs else (args[0] if args else "")
+        return self._pick(str(job_type)).call_sync(*args, **kwargs)
+
+    def sweep_stale(self) -> int:
+        n = self.gpu.sweep_stale()
+        if self.cpu is not None:
+            n += self.cpu.sweep_stale()
+        return n
+
+    def queue_depth(self) -> int:
+        return self.gpu.queue_depth() + (self.cpu.queue_depth() if self.cpu is not None else 0)
+
+    def stop(self) -> None:
+        self.gpu.stop()
+        if self.cpu is not None:
+            self.cpu.stop()
+
+    def stats(self) -> Dict[str, Any]:
+        g = self.gpu.stats()
+        if self.cpu is None:
+            g["cpu_llm"] = {"enabled": False}
+            return g
+        c = self.cpu.stats()
+        merged = dict(g)
+        merged["queue_depth"] = g["queue_depth"] + c["queue_depth"]
+        merged["max_queue_depth"] = max(g["max_queue_depth"], c["max_queue_depth"])
+        merged["total_calls"] = g["total_calls"] + c["total_calls"]
+        merged["valid_json_calls"] = g["valid_json_calls"] + c["valid_json_calls"]
+        merged["failed_calls"] = g["failed_calls"] + c["failed_calls"]
+        merged["valid_json_rate"] = round(merged["valid_json_calls"] / max(1, merged["total_calls"]), 4)
+        by_type = dict(g["calls_by_type"])
+        for k, v in c["calls_by_type"].items():
+            by_type[k] = by_type.get(k, 0) + v
+        merged["calls_by_type"] = by_type
+        dropped = dict(g["dropped"])
+        for k, v in c["dropped"].items():
+            dropped[k] = dropped.get(k, 0) + v
+        merged["dropped"] = dropped
+        merged["dropped_total"] = sum(dropped.values())
+        merged["cpu_llm"] = {
+            "enabled": True,
+            "healthy": c["healthy"],
+            "model": c["model"],
+            "types": sorted(self.cpu_types),
+            "queue_depth": c["queue_depth"],
+            "calls_by_type": c["calls_by_type"],
+            "avg_latency_by_type_s": c["avg_latency_by_type_s"],
+            "valid_json_rate": c["valid_json_rate"],
+            "routed_to_cpu": dict(self.routed_to_cpu),
+            "fell_back_to_gpu": dict(self.cpu_fallback),
+        }
+        merged["gpu_calls_by_type"] = g["calls_by_type"]
+        return merged
+
+
+def build_llm() -> Any:
+    """GPU client, wrapped with the optional CPU client when CPU_LLM=on."""
+    gpu = LocalLLMClient()
+    if os.environ.get("CPU_LLM", "off").strip().lower() not in ("1", "on", "true", "yes"):
+        return gpu
+    cpu = LocalLLMClient(
+        base_url=os.environ.get("CPU_LLM_URL", "http://127.0.0.1:8094"),
+        model_name=os.environ.get("CPU_LLM_MODEL_NAME", "Qwen3-0.6B-Q4_K_M"),
+        workers=1,
+    )
+    return RoutedLLM(gpu, cpu)

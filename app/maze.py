@@ -68,6 +68,39 @@ class Maze:
 
         self.all_sectors: List[str] = sorted(self.sector_tiles.keys())
 
+        # Keep only tiles in the main connected walkable component (the town the
+        # residents live in). Some sector-labelled tiles sit in sealed pockets
+        # (e.g. behind counters); sending an agent there leaves it stuck outside.
+        from collections import deque
+        seen: set = set()
+        comps: List[set] = []
+        for yy in range(self.height):
+            for xx in range(self.width):
+                if self.is_walkable(xx, yy) and (xx, yy) not in seen:
+                    comp = {(xx, yy)}
+                    seen.add((xx, yy))
+                    dq = deque([(xx, yy)])
+                    while dq:
+                        cx, cy = dq.popleft()
+                        for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                            if self.is_walkable(nx, ny) and (nx, ny) not in seen:
+                                seen.add((nx, ny))
+                                comp.add((nx, ny))
+                                dq.append((nx, ny))
+                    comps.append(comp)
+        # The largest component is the unreachable outer border; the town is the
+        # component that contains the public hubs (e.g. Hobbs Cafe).
+        hub = self.sector_tiles.get("Hobbs Cafe") or []
+        main = next((c for c in comps if hub and hub[0] in c), None)
+        if main is None:
+            main = max(comps, key=len) if comps else set()
+        self.main_component = main
+        for d in (self.sector_tiles, self.arena_tiles, self.object_tiles):
+            for k in list(d.keys()):
+                kept = [t for t in d[k] if t in main]
+                if kept:
+                    d[k] = kept
+
     @staticmethod
     def _load_blocks(path: Path, idx: int) -> Dict[str, str]:
         out: Dict[str, str] = {}

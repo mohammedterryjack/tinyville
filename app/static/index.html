@@ -142,9 +142,8 @@
   </div>
   <div class="pill">
     <span style="color:var(--muted);font-size:12px;">NPCs</span>
-    <button class="btn" data-agents="8">8</button>
-    <button class="btn" data-agents="12">12</button>
-    <button class="btn active" data-agents="25">25</button>
+    <button class="btn active" data-agents="12" title="Story cast (default)">12</button>
+    <button class="btn" data-agents="25" title="Full Smallville">25</button>
   </div>
   <div class="pill" id="llm-pill" title="Local LLM status">
     <span class="dot" id="llm-dot"></span>
@@ -192,7 +191,10 @@ const spriteCache = {};
 
 let meta = { sectors: [] };
 let state = null;
-let smoothPos = {}; // name -> {x, y, frame}
+let smoothPos = {}; // name -> {x, y, fx, fy, tx, ty, t0, moving}
+let pollMs = 700;
+let lastPollAt = performance.now();
+let rosterKey = '';
 let selectedAgent = null;
 let selectedDetail = null;
 let followAgent = false;
@@ -337,6 +339,20 @@ function esc(s) {
 function renderDrawer() {
   const body = document.getElementById('drawer-body');
   if (!state) { body.innerHTML = '<div class="row">Connecting to Tinyville…</div>'; return; }
+  renderDrawerInner(body);
+}
+
+let lastDrawerHtml = '';
+function setDrawer(body, html) {
+  if (html === lastDrawerHtml) return; // avoid DOM churn when nothing changed
+  const scroll = body.scrollTop;
+  body.innerHTML = html;
+  body.scrollTop = scroll;
+  lastDrawerHtml = html;
+  bindDrawer(body);
+}
+
+function renderDrawerInner(body) {
 
   if (activeTab === 'agent' && selectedDetail) {
     const d = selectedDetail;
@@ -362,7 +378,7 @@ function renderDrawer() {
 
     const replyHtml = lastInterviewReply ? `<div class="reply-box"><strong>${esc(d.first_name)}:</strong> ${esc(lastInterviewReply.reply)} <span class="badge ${lastInterviewReply.source==='llm'?'llm':''}">${esc(lastInterviewReply.source)}</span></div>` : '';
 
-    body.innerHTML = `
+    setDrawer(body, `
       <div class="agent-header">
         <img class="portrait" src="/assets/characters/profile/${esc(d.sprite)}" alt="${esc(d.name)}">
         <div>
@@ -371,7 +387,7 @@ function renderDrawer() {
           <div class="agent-sub">At ${esc(d.sector)} ${d.attending_party ? '· 🎉 Party guest' : ''}</div>
         </div>
       </div>
-      <div class="status-box">${esc(d.emoji)} <strong>${esc(d.activity)}</strong></div>
+      <div class="status-box">${esc(d.emoji)} <strong>${esc(d.activity)}</strong>${d.intent ? '<div class="agent-sub">Today: ' + esc(d.intent) + '</div>' : ''}</div>
       <div>
         <div class="section-title">Ask or Whisper</div>
         <div class="input-row">
@@ -384,25 +400,33 @@ function renderDrawer() {
       ${convHtml}
       <div><div class="section-title">Today's Plan</div><div class="list">${planHtml}</div></div>
       <div><div class="section-title">Memory Stream</div><div class="list">${memHtml}</div></div>
-    `;
+    `);
 
-    document.getElementById('btn-ask').onclick = async () => {
+}
+
+function bindDrawer(body) {
+  body.querySelectorAll('[data-pick]').forEach(el => {
+    el.onclick = () => selectAgent(el.dataset.pick, true);
+  });
+  const ask = document.getElementById('btn-ask');
+  if (ask) ask.onclick = async () => {
       const q = document.getElementById('inp-msg').value.trim();
       if (!q) return;
-      document.getElementById('btn-ask').textContent = '…';
-      const r = await fetch('/api/interview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent: d.name, question: q }) });
+      ask.textContent = '…';
+      const r = await fetch('/api/interview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent: selectedAgent, question: q }) });
       if (r.ok) lastInterviewReply = await r.json();
+      lastDrawerHtml = '';
       renderDrawer();
     };
-    document.getElementById('btn-whisper').onclick = async () => {
+  const wh = document.getElementById('btn-whisper');
+  if (wh) wh.onclick = async () => {
       const t = document.getElementById('inp-msg').value.trim();
       if (!t) return;
-      await fetch('/api/whisper', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent: d.name, text: t }) });
+      await fetch('/api/whisper', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent: selectedAgent, text: t }) });
       await fetchAgentDetail();
       renderDrawer();
     };
-    return;
-  }
+}
 
   // Town tab
   const spreadHtml = (state.spread || []).map(s => {
@@ -425,14 +449,11 @@ function renderDrawer() {
       <div>${esc(f.text)}</div>
     </div>`).join('');
 
-  body.innerHTML = `
+  setDrawer(body, `
     <div><div class="section-title">Information Spread</div><div class="list">${spreadHtml}</div></div>
     <div><div class="section-title">Residents (click to inspect)</div><div class="chips">${chipsHtml}</div></div>
     <div><div class="section-title">Live Town Feed</div><div class="list">${feedHtml}</div></div>
-  `;
-  body.querySelectorAll('[data-pick]').forEach(el => {
-    el.onclick = () => selectAgent(el.dataset.pick, true);
-  });
+  `);
 }
 
 function updateHud() {
@@ -451,14 +472,44 @@ function updateHud() {
   document.getElementById('llm-label').textContent = lbl;
 }
 
+function decodeCompact(c) {
+  const dirs = { d: 'down', l: 'left', r: 'right', u: 'up' };
+  const agents = c.a.map((r, i) => ({
+    name: c.names[i],
+    first_name: c.names[i].split(' ')[0],
+    sprite: c.names[i].replace(/ /g, '_') + '.png',
+    x: r[0], y: r[1], facing: dirs[r[2]] || 'down', emoji: r[3], activity: r[4],
+    speech: r[5], sector: r[6], attending_party: !!r[7], chatting_with: r[8] || null,
+  }));
+  return {
+    sim_min: c.m, day: c.d, datetime: c.dt, hour: c.h, paused: !!c.p, speed: c.sp, agent_count: c.n,
+    agents,
+    spread: c.spread.map(x => ({ label: x[0], count: x[1], total: x[2] })),
+    feed: c.feed.map(f => ({ kind: f[0], time: f[1], text: f[2] })),
+    llm: { healthy: !!c.llm[0], model: c.llm[1], total_calls: c.llm[2], calls_per_sim_hour: c.llm[3], queue_depth: c.llm[4], enabled: !!c.llm[5] },
+  };
+}
+
 async function pollState() {
   try {
-    const r = await fetch('/api/state');
+    const r = await fetch('/api/state?compact=1');
     if (!r.ok) return;
-    state = await r.json();
+    const next = decodeCompact(await r.json());
+    const now = performance.now();
+    const gap = Math.min(2000, Math.max(200, now - lastPollAt));
+    lastPollAt = now;
+    for (const a of next.agents) {
+      const tx = a.x * TILE + 16, ty = a.y * TILE + 16;
+      let p = smoothPos[a.name];
+      if (!p) { p = { x: tx, y: ty }; smoothPos[a.name] = p; }
+      p.fx = p.x; p.fy = p.y; p.tx = tx; p.ty = ty; p.t0 = now; p.dur = gap;
+    }
+    const key = next.agents.map(a => a.name).join('|');
+    if (key !== rosterKey) lastDrawerHtml = '';
+    rosterKey = key;
+    state = next;
     updateHud();
     if (activeTab === 'agent' && selectedAgent) await fetchAgentDetail();
-    // Don't clobber input focus
     if (document.activeElement?.id !== 'inp-msg') renderDrawer();
   } catch (_) {}
 }
@@ -494,11 +545,11 @@ function draw() {
       const tx = a.x * TILE + 16, ty = a.y * TILE + 16;
       let p = smoothPos[a.name];
       if (!p) { p = { x: tx, y: ty, moving: false }; smoothPos[a.name] = p; }
-      const dx = tx - p.x, dy = ty - p.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 160) { p.x = tx; p.y = ty; p.moving = false; }
-      else if (dist > 0.6) { p.x += dx * 0.18; p.y += dy * 0.18; p.moving = true; }
-      else { p.moving = false; }
+      const fx = p.fx ?? tx, fy = p.fy ?? ty;
+      const jump = Math.hypot(tx - fx, ty - fy) > 160;
+      const k = jump ? 1 : Math.min(1, (performance.now() - (p.t0 ?? 0)) / (p.dur || pollMs));
+      p.moving = Math.hypot(tx - fx, ty - fy) > 0.5 && k < 1 && !jump;
+      p.x = fx + (tx - fx) * k; p.y = fy + (ty - fy) * k;
 
       const sp = getSprite(a.sprite);
       const row = DIR_ROW[a.facing] ?? 0;
@@ -611,7 +662,7 @@ if (!drawerOpen) { document.getElementById('drawer').classList.add('hidden'); do
 (async function init() {
   try { meta = await (await fetch('/api/meta')).json(); } catch (_) {}
   await pollState();
-  setInterval(pollState, 900);
+  setInterval(pollState, pollMs);
   requestAnimationFrame(draw);
 })();
 </script>
