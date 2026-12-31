@@ -368,10 +368,28 @@ class ActiveConversation:
     llm_state: str  # "none" | "queued" | "done" | "dropped"
     end_min: int
     topics: List[str] = field(default_factory=list)
+    realtime: bool = False
+    requested_at: float = 0.0
+    play_at: float = 0.0
+    line_s: float = 2.5
+    llm_kind: str = ""  # "news" | "smalltalk": which prompt the LLM job used
+    prefetched: bool = False
+    llm_started: bool = False  # the LLM job for this conversation has begun running
 
     def current_turn(self, sim_min: int) -> Optional[Dict[str, str]]:
         if not self.turns:
             return None
+        if self.realtime:
+            now = time.monotonic()
+            if self.llm_state == "queued":
+                # Open immediately with the teller's first line, then show that
+                # the listener is waiting. The news is already stored.
+                if now - self.requested_at < self.line_s:
+                    return self.turns[0]
+                listener = self.turns[1]["speaker"] if len(self.turns) > 1 else self.participants[1]
+                return {"speaker": listener, "text": "…"}
+            idx = min(len(self.turns) - 1, max(0, int((now - self.play_at) / self.line_s)))
+            return self.turns[idx]
         elapsed = max(0, sim_min - self.started_min)
         idx = min(len(self.turns) - 1, elapsed // 3)
         return self.turns[idx]
@@ -388,7 +406,26 @@ class ActiveConversation:
             "kind": self.kind,
             "source": self.source,
             "llm_state": self.llm_state,
+            "waiting": self.realtime and self.llm_state == "queued",
         }
+
+
+@dataclass
+class Prefetch:
+    """An LLM conversation prepared before two residents have actually met."""
+    pair: Tuple[str, str]
+    kind: str  # "news" | "smalltalk"
+    topics: List[str]
+    first: str  # speaker of the first line
+    second: str
+    created_min: int
+    requested_at: float
+    day_idx: int
+    state: str = "queued"  # "queued" | "ready" | "failed"
+    turns: Optional[List[Dict[str, str]]] = None
+    ready_at: float = 0.0
+    started: bool = False
+    conv_id: Optional[int] = None  # set once a live conversation adopted it
 
 
 class Agent:
@@ -529,9 +566,19 @@ class TinyvilleSimulation:
         # LLM budget knobs
         self.intent_batch = max(1, min(6, _env_int("LLM_INTENT_BATCH", 5)))
         self.llm_conv_enabled = os.environ.get("LLM_CONVERSATIONS", "1") == "1"
-        self.llm_conv_per_agent_day = _env_int("LLM_CONV_PER_AGENT_DAY", 2)
-        self.llm_conv_per_pair_day = _env_int("LLM_CONV_PER_PAIR_DAY", 1)
-        self.llm_reflections = os.environ.get("LLM_REFLECTIONS", "0") == "1"
+        # v0.3: daily caps are only a safety net; the adaptive budget is the real limit.
+        self.llm_conv_per_agent_day = _env_int("LLM_CONV_PER_AGENT_DAY", 40)
+        self.llm_conv_per_pair_day = _env_int("LLM_CONV_PER_PAIR_DAY", 6)
+        # "auto" (default): nightly LLM reflections only while the GPU has headroom.
+        # "1": always, "0": never.
+        self.llm_reflections = os.environ.get("LLM_REFLECTIONS", "auto").strip().lower()
+        self.llm_adaptive = os.environ.get("LLM_ADAPTIVE", "1") == "1"
+        self.budget_fraction = min(0.9, max(0.05, _env_float("LLM_BUDGET_FRACTION", 0.45)))
+        self.latency_default_s = max(0.2, _env_float("LLM_LATENCY_DEFAULT_S", 2.5))
+        self.llm_prefetch = os.environ.get("LLM_PREFETCH", "1") == "1"
+        self.prefetch_ttl_s = max(5.0, _env_float("LLM_PREFETCH_TTL_S", 45.0))
+        self.conv_timeout_s = max(1.0, _env_float("LLM_CONV_TIMEOUT_S", 15.0))
+        self.conv_line_s = max(0.5, _env_float("LLM_CONV_LINE_S", 2.5))
         self.chat_cooldown = _env_int("CHAT_COOLDOWN_MIN", 50)
         self.news_share_prob = _env_float("NEWS_SHARE_PROB", 0.06)
         self.mayor_share_prob = _env_float("MAYOR_SHARE_PROB", 0.02)
@@ -541,12 +588,24 @@ class TinyvilleSimulation:
         self.sim_min: int = 0
         self.speed: float = float(os.environ.get("DEFAULT_SPEED", "2"))
         self.paused: bool = False
+        self.llm_conv_stats = self._new_llm_conv_stats()
         self._sim_accum: float = 0.0
+        self.prefetches: Dict[Tuple[str, str], Prefetch] = {}
+        self._budget_tokens = 1.0
+        self._budget_t = time.monotonic()
+        self._budget_last_speed = self.speed
+        self._budget_target_integral = 0.0  # target LLM conversations, integrated over real time
+        self._budget_window_t = time.monotonic()
+        self._budget_window_sim = 0
+        self._budget_window_calls = 0
+        self.budget_stats = {"llm_conv_started": 0, "prefetch_started": 0, "prefetch_used": 0,
+                             "prefetch_wasted": 0, "reflect_llm": 0, "template_busy": 0,
+                             "template_budget": 0}
 
         self.conversations: Dict[int, ActiveConversation] = {}
         self.recent_feed: List[Dict[str, Any]] = []
         self._next_conv_id = 1
-        self.conv_counts = {"template_smalltalk": 0, "template_news": 0, "llm_news": 0, "llm_dropped": 0}
+        self.conv_counts = {"template_smalltalk": 0, "template_news": 0, "llm_news": 0, "llm_smalltalk": 0, "llm_dropped": 0}
         self.intent_batches = 0
         self.lines = LineBank(self.embedder)
         self.relationships = Relationships()
@@ -578,6 +637,171 @@ class TinyvilleSimulation:
             self._ticker_thread.join(timeout=2.0)
         self.llm.stop()
 
+    @staticmethod
+    def _new_llm_conv_stats() -> Dict[str, Any]:
+        return {"shown": 0, "discarded": 0, "wait_s": 0.0, "wait_count": 0,
+                "timeouts": 0, "failures": 0, "shown_news": 0, "shown_smalltalk": 0,
+                "shown_prefetched": 0}
+
+    # ------------------------------------------------------------------ adaptive LLM budget
+    def _llm_latency(self) -> float:
+        fn = getattr(self.llm, "latency_estimate", None)
+        lat = fn() if callable(fn) else 0.0
+        if not lat or lat <= 0:
+            st = self.llm.stats() if hasattr(self.llm, "stats") else {}
+            lat = float(st.get("avg_latency_s") or 0.0)
+        return lat if lat and lat > 0 else self.latency_default_s
+
+    def _llm_slots(self) -> int:
+        fn = getattr(self.llm, "conversation_load", None)
+        if callable(fn):
+            return fn()[1]
+        return max(1, int(getattr(self.llm, "workers", 2) or 2))
+
+    def _llm_load(self) -> Tuple[int, int]:
+        fn = getattr(self.llm, "conversation_load", None)
+        if callable(fn):
+            return fn()
+        return self.llm.queue_depth(), self._llm_slots()
+
+    def budget_rates(self) -> Dict[str, float]:
+        """Capacity and target in LLM calls per sim-hour, from live latency and sim speed."""
+        lat = self._llm_latency()
+        slots = self._llm_slots()
+        speed = max(0.1, float(self.speed or 0.0))
+        per_real_s = slots / lat
+        real_s_per_sim_hour = 60.0 / speed
+        cap = per_real_s * real_s_per_sim_hour
+        return {
+            "latency_s": lat,
+            "slots": slots,
+            "capacity_per_sim_hour": cap,
+            "target_per_sim_hour": cap * self.budget_fraction,
+            "target_per_real_s": per_real_s * self.budget_fraction,
+        }
+
+    def _refresh_budget(self) -> None:
+        now = time.monotonic()
+        dt = max(0.0, now - self._budget_t)
+        self._budget_t = now
+        rate = self.budget_rates()["target_per_real_s"]
+        burst = 2.0
+        self._budget_tokens = min(burst, self._budget_tokens + dt * rate)
+        self._budget_target_integral += dt * rate
+
+    def _take_budget(self) -> bool:
+        if not self.llm_adaptive:
+            return True
+        self._refresh_budget()
+        if self._budget_tokens >= 1.0:
+            self._budget_tokens -= 1.0
+            return True
+        return False
+
+    def _refund_budget(self) -> None:
+        if self.llm_adaptive:
+            self._budget_tokens = min(2.0, self._budget_tokens + 1.0)
+
+    def _budget_available(self) -> bool:
+        if not self.llm_adaptive:
+            return True
+        self._refresh_budget()
+        return self._budget_tokens >= 1.0
+
+    def _gpu_has_free_slot(self) -> bool:
+        load, slots = self._llm_load()
+        return load < slots
+
+    def _gpu_idle(self) -> bool:
+        load, _slots = self._llm_load()
+        return load == 0
+
+    def llm_conversation_metrics(self) -> Dict[str, Any]:
+        with self._lock:
+            m = self.llm_conv_stats
+            avg = round(m["wait_s"] / m["wait_count"], 2) if m["wait_count"] else 0.0
+            rates = self.budget_rates()
+            sim_hours = max(1 / 60.0, self.sim_min / 60.0)
+            try:
+                total_calls = int(self.llm.stats().get("total_calls", 0) or 0)
+            except Exception:
+                total_calls = 0
+            resolved = m["shown"] + m["discarded"]
+            self._refresh_budget()
+            return {
+                "llm_conversations_shown": m["shown"],
+                "llm_conversations_discarded": m["discarded"],
+                "llm_conversations_shown_share": round(m["shown"] / resolved, 3) if resolved else None,
+                "llm_conversations_avg_wait_s": avg,
+                "llm_conversations_waiting": sum(
+                    1 for c in self.conversations.values() if c.realtime and c.llm_state == "queued"
+                ),
+                "llm_conversations_timeouts": m["timeouts"],
+                "llm_conversations_failures": m["failures"],
+                "llm_conversations_shown_by_kind": {
+                    "news": m["shown_news"], "smalltalk": m["shown_smalltalk"],
+                    "prefetched": m["shown_prefetched"],
+                },
+                "llm_budget": {
+                    "adaptive": self.llm_adaptive,
+                    "fraction": self.budget_fraction,
+                    "latency_s": round(rates["latency_s"], 2),
+                    "slots": rates["slots"],
+                    "speed": self.speed,
+                    "capacity_per_sim_hour": round(rates["capacity_per_sim_hour"], 2),
+                    "target_per_sim_hour": round(rates["target_per_sim_hour"], 2),
+                    "actual_calls_per_sim_hour": round(total_calls / sim_hours, 2),
+                    "actual_llm_conversations_per_sim_hour": round(self.budget_stats["llm_conv_started"] / sim_hours, 2),
+                    "target_conversations_so_far": round(self._budget_target_integral, 1),
+                    "tokens": round(self._budget_tokens, 2),
+                    "load": list(self._llm_load()),
+                    **{k: v for k, v in self.budget_stats.items()},
+                },
+            }
+
+    def _finish_conversation(self, conv: ActiveConversation) -> None:
+        if self.conversations.get(conv.conv_id) is not conv:
+            return
+        for pname in conv.participants:
+            ag = self.agents.get(pname)
+            if ag and ag.active_conv_id == conv.conv_id:
+                ag.chat_partner = None
+                ag.active_conv_id = None
+                self._refresh_label(ag)
+        del self.conversations[conv.conv_id]
+
+    def _fallback_conversation(self, conv: ActiveConversation, reason: str) -> None:
+        if self.conversations.get(conv.conv_id) is not conv or conv.llm_state != "queued":
+            return
+        now = time.monotonic()
+        conv.llm_state = "dropped"
+        conv.play_at = now
+        m = self.llm_conv_stats
+        m["discarded"] += 1
+        m["wait_s"] += max(0.0, now - conv.requested_at)
+        m["wait_count"] += 1
+        m["timeouts" if reason == "timeout" else "failures"] += 1
+        self.conv_counts["llm_dropped"] += 1
+
+    def _update_conversations(self) -> None:
+        now = time.monotonic()
+        for conv in list(self.conversations.values()):
+            if not conv.realtime:
+                if self.sim_min >= conv.end_min:
+                    self._finish_conversation(conv)
+                continue
+            if conv.llm_state == "queued" and now - conv.requested_at >= self.conv_timeout_s:
+                self._fallback_conversation(conv, "timeout")
+            # Safety limit for very fast or manually stepped simulations.
+            sim_limit = max(180.0, (self.conv_timeout_s + 4 * self.conv_line_s) * min(max(self.speed, 1.0), 5.0) * 1.5)
+            if self.sim_min - conv.started_min >= sim_limit:
+                if conv.llm_state == "queued":
+                    self._fallback_conversation(conv, "timeout")
+                self._finish_conversation(conv)
+            elif conv.llm_state != "queued" and now - conv.play_at >= len(conv.turns) * conv.line_s:
+                self._finish_conversation(conv)
+        self._expire_prefetches(now)
+
     def _ticker_loop(self) -> None:
         last = time.monotonic()
         while not self._stop:
@@ -586,6 +810,9 @@ class TinyvilleSimulation:
             dt = min(1.0, now - last)
             last = now
             with self._lock:
+                # Real-time deadlines also apply while the simulation is paused.
+                if (self.paused or self.speed <= 0) and self.conversations:
+                    self._update_realtime_paused()
                 if self.paused or self.speed <= 0:
                     continue
                 self._sim_accum += dt * self.speed
@@ -594,6 +821,17 @@ class TinyvilleSimulation:
                     self._sim_accum -= steps
                     for _ in range(min(steps, 12)):
                         self.step_one_minute()
+
+    def _update_realtime_paused(self) -> None:
+        now = time.monotonic()
+        for conv in list(self.conversations.values()):
+            if not conv.realtime:
+                continue
+            if conv.llm_state == "queued" and now - conv.requested_at >= self.conv_timeout_s:
+                self._fallback_conversation(conv, "timeout")
+            if conv.llm_state != "queued" and now - conv.play_at >= len(conv.turns) * conv.line_s:
+                self._finish_conversation(conv)
+        self._expire_prefetches(now)
 
     def reset(self, agent_count: Optional[int] = None) -> None:
         with self._lock:
@@ -607,7 +845,14 @@ class TinyvilleSimulation:
             self.conversations.clear()
             self.recent_feed.clear()
             self._next_conv_id = 1
-            self.conv_counts = {"template_smalltalk": 0, "template_news": 0, "llm_news": 0, "llm_dropped": 0}
+            self.conv_counts = {"template_smalltalk": 0, "template_news": 0, "llm_news": 0, "llm_smalltalk": 0, "llm_dropped": 0}
+            self.llm_conv_stats = self._new_llm_conv_stats()
+            self.prefetches.clear()
+            self._budget_tokens = 1.0
+            self._budget_t = time.monotonic()
+            self._budget_target_integral = 0.0
+            for k in self.budget_stats:
+                self.budget_stats[k] = 0
             for spec in self._select_specs(self.agent_count):
                 ag = Agent(spec, self.maze, self.embedder, self.rng)
                 ag.daily_plan = ag.build_schedule(0, self.maze)
@@ -737,16 +982,8 @@ class TinyvilleSimulation:
             day_idx = self._day()
             mod = self._mod()
 
-            # 1. Close finished conversations
-            for cid, conv in list(self.conversations.items()):
-                if self.sim_min >= conv.end_min:
-                    for pname in conv.participants:
-                        ag = self.agents.get(pname)
-                        if ag and ag.active_conv_id == cid:
-                            ag.chat_partner = None
-                            ag.active_conv_id = None
-                            self._refresh_label(ag)
-                    del self.conversations[cid]
+            # 1. Close finished conversations and expire real-time LLM waits
+            self._update_conversations()
 
             # 2. Plans, movement
             for name in self.agent_order:
@@ -813,8 +1050,10 @@ class TinyvilleSimulation:
                         ag.reflected_day = day_idx
                         self._reflect(ag, day_idx)
 
-            # 5. Encounters
+            # 5. Encounters (with LLM replies pre-fetched for pairs about to meet)
             if self.sim_min % 3 == 0:
+                if self.llm_prefetch and self.llm_conv_enabled and self.llm.enabled:
+                    self._maybe_prefetch(day_idx)
                 self._check_encounters(mod, day_idx)
 
             # 6. Drop stale LLM jobs
@@ -829,7 +1068,10 @@ class TinyvilleSimulation:
 
     # ------------------------------------------------------------------ encounters
     def _check_encounters(self, mod: int, day_idx: int) -> None:
-        if len(self.conversations) >= max(2, self.agent_count // 4):
+        # Waiting or playing LLM conversations must not prevent other residents
+        # from starting their own conversations.
+        ordinary = sum(1 for c in self.conversations.values() if not c.realtime)
+        if ordinary >= max(2, self.agent_count // 4):
             return
         cands = [
             self.agents[n] for n in self.agent_order
@@ -1010,77 +1252,202 @@ class TinyvilleSimulation:
                     x.knows_mayor = True
                     x.mayor_heard_from = y.name
 
-        # Escalate only news conversations to the LLM, within budgets
-        if news and self.llm_conv_enabled and self.llm.enabled and self.llm.check_health():
-            self.escalation_stats["considered"] += 1
-            score = self.escalation.score(
-                news=True,
-                first_meeting=rel == "new",
-                affinity=self.relationships.get(a.name, b.name),
-                both_idle=not a.path and not b.path,
-                social_hour=11 <= mod_hour <= 21,
-            )
-            if score >= self.escalation.THRESHOLD and self._llm_conv_allowed(a, b, day_idx):
-                self.escalation_stats["escalated"] += 1
+        # v0.3 adaptive budget: when the GPU has a free slot and budget remains, let the
+        # LLM write the conversation (news first, then first meetings, close ties, small talk).
+        # A pre-fetched reply is used when one was prepared for this pair.
+        if self.llm_conv_enabled and self.llm.enabled:
+            if news:
+                self.escalation_stats["considered"] += 1
+            if self._adopt_prefetch(a, b, conv):
+                if news:
+                    self.escalation_stats["escalated"] += 1
+            elif self._want_llm_conversation(a, b, day_idx, bool(news)):
+                if news:
+                    self.escalation_stats["escalated"] += 1
                 self._enqueue_conversation(a, b, conv, day_idx)
 
+    # ------------------------------------------------------------------ LLM conversation choice
+    def _pair_key(self, a: Agent, b: Agent) -> Tuple[str, str]:
+        return (a.name, b.name) if a.name < b.name else (b.name, a.name)
+
+    def _conv_priority(self, news: bool, first_meeting: bool, affinity: float) -> int:
+        """Lower is more important: news, then first meetings, then close relationships, then small talk."""
+        if news:
+            return 0
+        if first_meeting:
+            return 1
+        if affinity >= 0.35:
+            return 2
+        return 3
+
     def _llm_conv_allowed(self, a: Agent, b: Agent, day_idx: int) -> bool:
+        # Hold at most a couple of pairs for generated dialogue, leaving the
+        # rest of the town free to walk and talk.
+        active = sum(1 for c in self.conversations.values() if c.realtime and c.llm_state == "queued")
+        if active >= (2 if self.agent_count <= 12 else 3):
+            return False
         if a.llm_conv_days.get(day_idx, 0) >= self.llm_conv_per_agent_day:
             return False
         if b.llm_conv_days.get(day_idx, 0) >= self.llm_conv_per_agent_day:
             return False
-        key_a = (b.name, day_idx)
-        if a.llm_pair_days.get(key_a, 0) >= self.llm_conv_per_pair_day:
+        if a.llm_pair_days.get((b.name, day_idx), 0) >= self.llm_conv_per_pair_day:
             return False
         return True
 
-    def _enqueue_conversation(self, a: Agent, b: Agent, conv: ActiveConversation, day_idx: int) -> None:
+    def _want_llm_conversation(self, a: Agent, b: Agent, day_idx: int, news: bool) -> bool:
+        """Adaptive choice: use the LLM when it has a free slot and budget remains."""
+        if not (self.llm_conv_enabled and self.llm.enabled and self.llm.check_health()):
+            return False
+        if not self.llm_adaptive and not news:
+            return False
+        if not self._llm_conv_allowed(a, b, day_idx):
+            self.budget_stats["template_capped"] = self.budget_stats.get("template_capped", 0) + 1
+            return False
+        # Only start a live LLM conversation if the model can begin it promptly,
+        # so the reply lands well inside the real-time timeout.
+        if not self._gpu_has_free_slot():
+            self.budget_stats["template_busy"] += 1
+            return False
+        if not self._take_budget():
+            self.budget_stats["template_budget"] += 1
+            return False
+        return True
+
+    def _count_llm_conv(self, a: Agent, b: Agent, day_idx: int) -> None:
+        self.budget_stats["llm_conv_started"] += 1
+        a.llm_conv_days[day_idx] = a.llm_conv_days.get(day_idx, 0) + 1
+        b.llm_conv_days[day_idx] = b.llm_conv_days.get(day_idx, 0) + 1
+        a.llm_pair_days[(b.name, day_idx)] = a.llm_pair_days.get((b.name, day_idx), 0) + 1
+        b.llm_pair_days[(a.name, day_idx)] = b.llm_pair_days.get((a.name, day_idx), 0) + 1
+        for ag in (a, b):
+            for k in [k for k in ag.llm_pair_days if k[1] < day_idx]:
+                del ag.llm_pair_days[k]
+            for k in [k for k in ag.llm_conv_days if k < day_idx]:
+                del ag.llm_conv_days[k]
+
+    def _news_facts(self, first: Agent, topics: List[str], day_idx: int) -> List[str]:
         facts = []
-        if "party" in conv.topics:
-            facts.append(PARTY_FACT)
-        if "mayor" in conv.topics:
-            facts.append(MAYOR_FACT)
-        teller = a
-        if "party" in conv.topics and not a.knows_party:
-            teller = b
-        user = (
-            f"Write a short friendly chat at {conv.sector}.\n"
-            f"{a.name} ({a.role}) and {b.name} ({b.role}).\n"
-            f"News being shared: {'; '.join(facts)}.\n"
-            f"Give 3 turns alternating speakers, starting with the one who knows the news. "
-            f"Each turn under 22 words, natural and in character."
+        if "party" in topics:
+            owner = "I'm hosting" if first.name == "Isabella Rodriguez" else "Isabella is hosting"
+            day = "today" if day_idx == PARTY_DAY else "Feb 14"
+            facts.append(f"{owner} a Valentine's party at Hobbs Cafe, {day} 5pm")
+        if "mayor" in topics:
+            facts.append("I'm running for mayor" if first.name == "Sam Moore" else "Sam Moore is running for mayor")
+        return facts
+
+    def _conversation_prompt(
+        self, first: Agent, second: Agent, kind: str, topics: List[str], day_idx: int, place: str
+    ) -> str:
+        if kind == "news":
+            facts = self._news_facts(first, topics, day_idx)
+            return (
+                f"Friendly chat. {first.first_name} tells {second.first_name}: {'; '.join(facts)}.\n"
+                f"Write exactly 2 short spoken lines: {first.first_name}, then {second.first_name}. "
+                f"Each under 12 words, natural, no speaker names."
+            )
+        rel = "friends" if self.relationships.get(first.name, second.name) >= 0.35 else "acquaintances"
+        a_act = first.block.activity if first.block else first.current_activity
+        return (
+            f"Friendly small talk at {place or 'Smallville'} between {first.first_name} ({first.role}) "
+            f"and {second.first_name} ({second.role}), who are {rel}. {first.first_name} is {a_act}.\n"
+            f"Write exactly 2 short spoken lines: {first.first_name}, then {second.first_name}. "
+            f"Each under 12 words, natural, no speaker names."
         )
-        # Order: speaker who tells the news first
-        first = a if conv.turns and conv.turns[0]["speaker"] == a.name else b
+
+    @staticmethod
+    def _parse_turns(res: Optional[Dict[str, Any]], first: Agent, second: Agent) -> List[Dict[str, str]]:
+        turns: List[Dict[str, str]] = []
+        if not res or not isinstance(res.get("turns"), list):
+            return turns
+        names = [x for person in (first, second) for x in (person.name, person.first_name)]
+        for i, t in enumerate(res["turns"][:2]):
+            explicit = ""
+            if isinstance(t, dict):
+                explicit = str(t.get("speaker", ""))
+                t = t.get("text", "")
+            line = str(t).strip().strip('"').strip()
+            speaker = first if i % 2 == 0 else second
+            if explicit:
+                for person in (first, second):
+                    if explicit in (person.name, person.first_name):
+                        speaker = person
+            m = re.match(r"^(" + "|".join(re.escape(x) for x in names) + r")\s*:\s*", line)
+            if m:
+                for person in (first, second):
+                    if m.group(1) in (person.name, person.first_name):
+                        speaker = person
+                line = line[m.end():].strip()
+            line = line.strip('"').strip()
+            if len(line) >= 2 and line[0] == "'" and line[-1] == "'":
+                line = line[1:-1].strip()
+            if line:
+                turns.append({"speaker": speaker.name, "text": line[:100]})
+        if len(turns) >= 2 and turns[0]["speaker"] == turns[1]["speaker"]:
+            # A model may name the listener on both lines; keep it a dialogue.
+            turns[1]["speaker"] = second.name if turns[0]["speaker"] == first.name else first.name
+        return turns
+
+    def _show_llm_turns(self, conv: ActiveConversation, turns: List[Dict[str, str]], now: float, waited: float) -> None:
+        conv.turns = turns
+        conv.source = "llm"
+        conv.llm_state = "done"
+        conv.realtime = True
+        conv.play_at = now
+        conv.line_s = self.conv_line_s
+        if conv.kind == "news":
+            self.conv_counts["llm_news"] += 1
+        else:
+            self.conv_counts["llm_smalltalk"] = self.conv_counts.get("llm_smalltalk", 0) + 1
+        m = self.llm_conv_stats
+        m["shown"] += 1
+        m["shown_news" if conv.kind == "news" else "shown_smalltalk"] += 1
+        if conv.prefetched:
+            m["shown_prefetched"] += 1
+        m["wait_s"] += max(0.0, waited)
+        m["wait_count"] += 1
+
+    def _enqueue_conversation(
+        self, a: Agent, b: Agent, conv: ActiveConversation, day_idx: int, count: bool = True
+    ) -> None:
+        if conv.kind == "news":
+            first = a if conv.turns and conv.turns[0]["speaker"] == a.name else b
+        else:
+            first = a
         second = b if first is a else a
+        conv.llm_kind = conv.kind
+        user = self._conversation_prompt(first, second, conv.kind, conv.topics, day_idx, conv.sector)
 
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             with self._lock:
                 live = self.conversations.get(conv.conv_id)
-                if live is not conv:
-                    conv.llm_state = "dropped"
+                if live is not conv or conv.llm_state != "queued":
+                    return  # reset, timed out, or already resolved
+                now = time.monotonic()
+                if now - conv.requested_at >= self.conv_timeout_s:
+                    self._fallback_conversation(conv, "timeout")
                     return
-                lines = []
-                if res and isinstance(res.get("turns"), list):
-                    for t in res["turns"][:3]:
-                        if isinstance(t, dict):
-                            t = t.get("text", "")
-                        s = str(t).strip().strip('"')
-                        s = re.sub(r"^[A-Z][a-z]+(\s[A-Z][a-z]+)?:\s*", "", s)
-                        if s:
-                            lines.append(s[:160])
-                if len(lines) >= 2:
-                    speakers = [first, second, first]
-                    conv.turns = [{"speaker": speakers[i].name, "text": ln} for i, ln in enumerate(lines)]
-                    conv.source = "llm"
-                    conv.llm_state = "done"
-                    self.conv_counts["llm_news"] += 1
+                turns = self._parse_turns(res, first, second)
+                if len(turns) >= 2:
+                    self._show_llm_turns(conv, turns, now, now - conv.requested_at)
                 else:
-                    conv.llm_state = "dropped"
+                    self._fallback_conversation(conv, "failure")
 
-        def on_drop(_reason: str) -> None:
-            conv.llm_state = "dropped"
-            self.conv_counts["llm_dropped"] += 1
+        def on_drop(reason: str) -> None:
+            with self._lock:
+                self._fallback_conversation(conv, "timeout" if reason == "stale" else "failure")
+
+        def is_stale() -> bool:
+            return (
+                self.conversations.get(conv.conv_id) is not conv
+                or conv.llm_state != "queued"
+                or time.monotonic() - conv.requested_at >= self.conv_timeout_s
+            )
+
+        # Set waiting state first: some clients complete the callback immediately.
+        conv.realtime = True
+        conv.requested_at = time.monotonic()
+        conv.line_s = self.conv_line_s
+        conv.llm_state = "queued"
 
         ok = self.llm.enqueue(
             priority=2,
@@ -1090,23 +1457,208 @@ class TinyvilleSimulation:
             user_prompt=user,
             schema_name="conversation",
             schema=CONVERSATION_SCHEMA,
-            max_tokens=130,
+            max_tokens=72,
             callback=on_done,
-            stale=lambda: self.conversations.get(conv.conv_id) is not conv or self.sim_min >= conv.end_min - 2,
+            stale=is_stale,
+            on_drop=on_drop,
+        )
+        if not ok:
+            # Rejected before entering the queue: just play the template conversation.
+            conv.realtime = False
+            conv.llm_state = "none"
+            if self.llm_adaptive:
+                self._budget_tokens = min(2.0, self._budget_tokens + 1.0)
+        elif count:
+            self._count_llm_conv(a, b, day_idx)
+
+    # ------------------------------------------------------------------ prefetch
+    def _future_close(self, a: Agent, b: Agent, horizon: int) -> bool:
+        """True if a and b come within chatting distance within `horizon` sim-minutes,
+        following their current paths (each moves up to 3 tiles per sim-minute)."""
+        pa, pb = a.tile, b.tile
+        ia = ib = 0
+        for _ in range(max(1, horizon)):
+            for _step in range(3):
+                if ia < len(a.path):
+                    pa = a.path[ia]
+                    ia += 1
+            for _step in range(3):
+                if ib < len(b.path):
+                    pb = b.path[ib]
+                    ib += 1
+            d = abs(pa[0] - pb[0]) + abs(pa[1] - pb[1])
+            if d <= 6:
+                return True
+            if ia >= len(a.path) and ib >= len(b.path):
+                break
+        return False
+
+    def _maybe_prefetch(self, day_idx: int) -> None:
+        if not self.llm.check_health():
+            return
+        # Keep at most one unused prefetch, and only start one when a slot is free.
+        if any(pf.conv_id is None and pf.state in ("queued", "ready") for pf in self.prefetches.values()):
+            return
+        if not self._gpu_idle() or not self._budget_available():
+            return
+        if any(c.realtime and c.llm_state == "queued" for c in self.conversations.values()):
+            return
+        lat = self._llm_latency()
+        speed = max(0.5, float(self.speed or 1.0))
+        horizon = int(max(3, min(40, lat * speed * 1.3)))
+        free = [
+            self.agents[n] for n in self.agent_order
+            if self.agents[n].chat_partner is None and not self.agents[n].asleep
+        ]
+        best = None
+        for i in range(len(free)):
+            a = free[i]
+            for j in range(i + 1, len(free)):
+                b = free[j]
+                if self._pair_key(a, b) in self.prefetches:
+                    continue
+                last = a.pair_last_chat.get(b.name)
+                if last is not None and self.sim_min - last < self.chat_cooldown:
+                    continue
+                dist = abs(a.tile[0] - b.tile[0]) + abs(a.tile[1] - b.tile[1])
+                if dist > 6 + 3 * horizon or not (a.path or b.path):
+                    continue
+                if not self._llm_conv_allowed(a, b, day_idx):
+                    continue
+                if not self._future_close(a, b, horizon):
+                    continue
+                topics = self._news_between(a, b)
+                first_meeting = b.name not in a.met
+                pr = self._conv_priority(bool(topics), first_meeting, self.relationships.get(a.name, b.name))
+                cand = (pr, dist, a, b, topics)
+                if best is None or cand[:2] < best[:2]:
+                    best = cand
+        if best is None:
+            return
+        _pr, _d, a, b, topics = best
+        if not self._take_budget():
+            return
+        self._start_prefetch(a, b, topics, day_idx)
+
+    def _start_prefetch(self, a: Agent, b: Agent, topics: List[str], day_idx: int) -> None:
+        # News is only shared with a small probability at the meeting, so a news
+        # pre-fetch would usually be wasted. Pre-fetch small talk; if the meeting
+        # turns out to share news, the news reply is requested live instead.
+        kind = "smalltalk"
+        topics = []
+        first = a
+        second = b if first is a else a
+        pf = Prefetch(
+            pair=self._pair_key(a, b),
+            kind=kind,
+            topics=list(topics),
+            first=first.name,
+            second=second.name,
+            created_min=self.sim_min,
+            requested_at=time.monotonic(),
+            day_idx=day_idx,
+        )
+        self.prefetches[pf.pair] = pf
+        user = self._conversation_prompt(first, second, kind, topics, day_idx, a.current_sector)
+
+        def on_done(res: Optional[Dict[str, Any]]) -> None:
+            with self._lock:
+                if self.prefetches.get(pf.pair) is not pf:
+                    return
+                turns = self._parse_turns(res, first, second)
+                now = time.monotonic()
+                if len(turns) >= 2:
+                    pf.turns = turns
+                    pf.state = "ready"
+                    pf.ready_at = now
+                else:
+                    pf.state = "failed"
+                if pf.conv_id is not None:
+                    conv = self.conversations.get(pf.conv_id)
+                    if conv is not None and conv.llm_state == "queued":
+                        if pf.state == "ready" and now - conv.requested_at < self.conv_timeout_s:
+                            self._show_llm_turns(conv, turns, now, now - conv.requested_at)
+                        else:
+                            self._fallback_conversation(conv, "failure")
+                        self.prefetches.pop(pf.pair, None)
+
+        def on_drop(_reason: str) -> None:
+            with self._lock:
+                if self.prefetches.get(pf.pair) is not pf:
+                    return
+                pf.state = "failed"
+                if pf.conv_id is not None:
+                    conv = self.conversations.get(pf.conv_id)
+                    if conv is not None:
+                        self._fallback_conversation(conv, "failure")
+                    self.prefetches.pop(pf.pair, None)
+
+        def is_stale() -> bool:
+            if self.prefetches.get(pf.pair) is not pf:
+                return True
+            if pf.conv_id is not None:
+                conv = self.conversations.get(pf.conv_id)
+                return conv is None or conv.llm_state != "queued" or time.monotonic() - conv.requested_at >= self.conv_timeout_s
+            return time.monotonic() - pf.requested_at > self.prefetch_ttl_s
+
+        ok = self.llm.enqueue(
+            priority=2,
+            job_key=f"prefetch:{pf.pair[0]}:{pf.pair[1]}:{self.sim_min}",
+            job_type="conversation",
+            system_prompt=SYSTEM_PREFIX,
+            user_prompt=user,
+            schema_name="conversation",
+            schema=CONVERSATION_SCHEMA,
+            max_tokens=72,
+            callback=on_done,
+            stale=is_stale,
             on_drop=on_drop,
         )
         if ok:
-            conv.llm_state = "queued"
-            a.llm_conv_days[day_idx] = a.llm_conv_days.get(day_idx, 0) + 1
-            b.llm_conv_days[day_idx] = b.llm_conv_days.get(day_idx, 0) + 1
-            a.llm_pair_days[(b.name, day_idx)] = a.llm_pair_days.get((b.name, day_idx), 0) + 1
-            b.llm_pair_days[(a.name, day_idx)] = b.llm_pair_days.get((a.name, day_idx), 0) + 1
-            # keep only today's pair counters
-            for ag in (a, b):
-                for k in [k for k in ag.llm_pair_days if k[1] < day_idx]:
-                    del ag.llm_pair_days[k]
-                for k in [k for k in ag.llm_conv_days if k < day_idx]:
-                    del ag.llm_conv_days[k]
+            self.budget_stats["prefetch_started"] += 1
+        else:
+            self.prefetches.pop(pf.pair, None)
+            self._budget_tokens = min(2.0, self._budget_tokens + 1.0)
+
+    def _adopt_prefetch(self, a: Agent, b: Agent, conv: ActiveConversation) -> bool:
+        """Use a pre-fetched reply for this conversation if it matches. Returns True if handled."""
+        pf = self.prefetches.get(self._pair_key(a, b))
+        if pf is None or pf.conv_id is not None:
+            return False
+        compatible = pf.kind == conv.kind and (conv.kind != "news" or set(pf.topics) == set(conv.topics))
+        if not compatible or pf.state == "failed":
+            self.prefetches.pop(pf.pair, None)
+            self.budget_stats["prefetch_wasted"] += 1
+            self._refund_budget()
+            return False
+        now = time.monotonic()
+        conv.prefetched = True
+        conv.llm_kind = pf.kind
+        self.budget_stats["prefetch_used"] += 1
+        self._count_llm_conv(a, b, self._day())
+        if pf.state == "ready" and pf.turns:
+            self.prefetches.pop(pf.pair, None)
+            self._show_llm_turns(conv, pf.turns, now, 0.0)
+            return True
+        # Still being generated: keep the pair talking until it lands.
+        pf.conv_id = conv.conv_id
+        conv.realtime = True
+        conv.requested_at = now
+        conv.line_s = self.conv_line_s
+        conv.llm_state = "queued"
+        return True
+
+    def _expire_prefetches(self, now: float) -> None:
+        for key, pf in list(self.prefetches.items()):
+            if pf.conv_id is not None:
+                continue
+            age = now - pf.requested_at
+            if pf.state == "failed" or age > self.prefetch_ttl_s or (
+                pf.state == "ready" and now - pf.ready_at > self.prefetch_ttl_s
+            ):
+                self.prefetches.pop(key, None)
+                self.budget_stats["prefetch_wasted"] += 1
+                self._refund_budget()
 
     # ------------------------------------------------------------------ daily intents (batched LLM)
     def _maybe_request_intents(self, day_idx: int, mod: int) -> None:
@@ -1196,7 +1748,17 @@ class TinyvilleSimulation:
             insight += f" Tomorrow: {ag.intent.rstrip('.')}."
         ag.memory.add(insight[:260], "thought", self.sim_min, importance=6)
         self._log_feed("thought", f"{ag.first_name} reflected on the day.", [ag.name])
-        if self.llm_reflections and self.llm.enabled and self.llm.check_health():
+        if self.llm_reflections in ("0", "off", "false", "no") or not self.llm.enabled:
+            return
+        if self.llm_reflections == "auto":
+            # Only spend GPU time on nightly reflections while it is otherwise idle and
+            # the adaptive budget has room; conversations keep priority.
+            if not self.llm_adaptive or not self._gpu_idle() or not self._budget_available():
+                return
+            if any(c.realtime and c.llm_state == "queued" for c in self.conversations.values()):
+                return
+        if self.llm.check_health() and (self.llm_reflections != "auto" or self._take_budget()):
+            self.budget_stats["reflect_llm"] += 1
             self._enqueue_reflection(ag, day_idx, bits)
 
     def _enqueue_reflection(self, ag: Agent, day_idx: int, bits: List[str]) -> None:
@@ -1331,6 +1893,7 @@ class TinyvilleSimulation:
         sim_hours = max(1 / 60.0, self.sim_min / 60.0)
         s["calls_per_sim_hour"] = round(s["total_calls"] / sim_hours, 2)
         s["conversations"] = dict(self.conv_counts)
+        s.update(self.llm_conversation_metrics())
         s.update(self.plan_metrics())
         return s
 

@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import json_repair  # type: ignore
@@ -56,8 +56,8 @@ CONVERSATION_SCHEMA = {
         "turns": {
             "type": "array",
             "minItems": 2,
-            "maxItems": 3,
-            "items": {"type": "string", "maxLength": 140},
+            "maxItems": 2,
+            "items": {"type": "string", "maxLength": 90},
         }
     },
     "required": ["turns"],
@@ -164,12 +164,12 @@ class LocalLLMClient:
         self.queue_max = int(os.environ.get("LLM_QUEUE_MAX", "8"))
         self.type_caps: Dict[str, int] = {
             "daily_intent": int(os.environ.get("LLM_CAP_INTENT", "5")),
-            "conversation": int(os.environ.get("LLM_CAP_CONV", "3")),
+            "conversation": int(os.environ.get("LLM_CAP_CONV", "4")),
             "reflection": int(os.environ.get("LLM_CAP_REFLECT", "1")),
         }
         # Per-type real-time rate limits (calls/minute). 0 disables the limit.
         self.buckets: Dict[str, _Bucket] = {
-            "conversation": _Bucket(float(os.environ.get("LLM_CONV_PER_MIN", "8")), 3),
+            "conversation": _Bucket(float(os.environ.get("LLM_CONV_PER_MIN", "0")), 3),
             "reflection": _Bucket(float(os.environ.get("LLM_REFLECT_PER_MIN", "2")), 1),
         }
 
@@ -181,6 +181,10 @@ class LocalLLMClient:
         self._stop = False
         self._threads: List[threading.Thread] = []
         self._running = 0
+        self._interviews_active = 0
+        # Recent service time per background call (EWMA), used by the adaptive budget.
+        self.latency_ewma_s = 0.0
+        self.latency_samples = 0
 
         # Telemetry
         self.healthy = False
@@ -241,6 +245,24 @@ class LocalLLMClient:
     def _drop_locked(self, job: _LLMJob, reason: str) -> None:
         self._pending_keys.discard(job.job_key)
         self.dropped[reason] = self.dropped.get(reason, 0) + 1
+
+    def conversation_load(self) -> Tuple[int, int]:
+        """(jobs queued + running + interviews waiting/running, parallel slots)."""
+        with self._lock:
+            return len(self._pq) + self._running + self._interviews_active, max(1, self.workers)
+
+    def latency_estimate(self) -> float:
+        """Recent seconds per background call; 0.0 until the first call finished."""
+        with self._lock:
+            return self.latency_ewma_s
+
+    def _note_latency(self, dt: float) -> None:
+        with self._lock:
+            if self.latency_samples == 0:
+                self.latency_ewma_s = dt
+            else:
+                self.latency_ewma_s = 0.7 * self.latency_ewma_s + 0.3 * dt
+            self.latency_samples += 1
 
     def sweep_stale(self) -> int:
         """Drop queued jobs whose stale() predicate is true. Cheap; called from the sim tick."""
@@ -354,6 +376,30 @@ class LocalLLMClient:
         max_tokens: int = 120,
         temperature: float = 0.7,
     ) -> Optional[Dict[str, Any]]:
+        args = (job_type, system_prompt, user_prompt, schema_name, schema, max_tokens, temperature)
+        if job_type != "interview":
+            return self._call_sync(*args)
+        # Send interviews immediately and stop background workers from taking
+        # the next free slot until the interview has finished.
+        with self._cond:
+            self._interviews_active += 1
+        try:
+            return self._call_sync(*args)
+        finally:
+            with self._cond:
+                self._interviews_active -= 1
+                self._cond.notify_all()
+
+    def _call_sync(
+        self,
+        job_type: str,
+        system_prompt: str,
+        user_prompt: str,
+        schema_name: str,
+        schema: Dict[str, Any],
+        max_tokens: int = 120,
+        temperature: float = 0.7,
+    ) -> Optional[Dict[str, Any]]:
         if not self.enabled:
             return None
         if not self.check_health():
@@ -411,11 +457,12 @@ class LocalLLMClient:
     def _worker_loop(self) -> None:
         while True:
             with self._cond:
-                while not self._pq and not self._stop:
+                while (not self._pq or self._interviews_active > 0) and not self._stop:
                     self._cond.wait(timeout=0.5)
                 if self._stop:
                     return
                 job = heapq.heappop(self._pq)
+                self._running += 1
             if job.stale is not None:
                 try:
                     is_stale = job.stale()
@@ -429,7 +476,10 @@ class LocalLLMClient:
                             job.on_drop("stale")
                         except Exception:
                             pass
+                    with self._cond:
+                        self._running -= 1
                     continue
+            t_job = time.monotonic()
             try:
                 res = self.call_sync(
                     job_type=job.job_type,
@@ -443,8 +493,10 @@ class LocalLLMClient:
             except Exception:
                 pass
             finally:
+                self._note_latency(time.monotonic() - t_job)
                 with self._lock:
                     self._pending_keys.discard(job.job_key)
+                    self._running -= 1
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -544,6 +596,18 @@ class RoutedLLM:
         if self.cpu is not None:
             n += self.cpu.sweep_stale()
         return n
+
+    def conversation_load(self) -> Tuple[int, int]:
+        client = self._pick_readonly("conversation")
+        return client.conversation_load()
+
+    def latency_estimate(self) -> float:
+        return self._pick_readonly("conversation").latency_estimate()
+
+    def _pick_readonly(self, job_type: str) -> LocalLLMClient:
+        if job_type in self.cpu_types and self.cpu is not None and self._cpu_ok():
+            return self.cpu
+        return self.gpu
 
     def queue_depth(self) -> int:
         return self.gpu.queue_depth() + (self.cpu.queue_depth() if self.cpu is not None else 0)

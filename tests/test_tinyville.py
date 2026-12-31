@@ -113,6 +113,100 @@ class TestMultiDaySimulation(unittest.TestCase):
             httpd.server_close()
 
 
+class TestV03AdaptiveBudget(unittest.TestCase):
+    """v0.3: adaptive LLM budget and smooth LLM conversations under stub latency."""
+
+    WALL_S = 100
+
+    def _run(self, n, speed, latency):
+        stub = LatencyStub(latency=latency, workers=2)
+        emb = LocalEmbedder(os.environ.get("EMBED_MODEL_DIR", "/tmp/models/minilm"))
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=n, llm_client=stub, embedder=emb, seed=42)
+        sim.speed = speed
+        sim.start_background_ticker()
+        depths, orphans = [], 0
+        t_end = time.time() + self.WALL_S
+        try:
+            while time.time() < t_end:
+                time.sleep(1.0)
+                depths.append(stub.queue_depth())
+                with sim._lock:
+                    for ag in sim.agents.values():
+                        if ag.chat_partner and ag.active_conv_id not in sim.conversations:
+                            orphans += 1
+            # Let any conversation still waiting finish or time out.
+            time.sleep(latency + sim.conv_timeout_s + 4 * sim.conv_line_s)
+        finally:
+            sim.stop()
+            stub.stop()
+        m = sim.llm_conversation_metrics()
+        total_convs = sim.conv_counts["template_smalltalk"] + sim.conv_counts["template_news"]
+        print(
+            f"v03 n={n} speed={speed} lat={latency} sim_min={sim.sim_min} maxq={max(depths)} "
+            f"calls={stub.stats()['calls_by_type']} shown={m['llm_conversations_shown']} "
+            f"discarded={m['llm_conversations_discarded']} avg_wait={m['llm_conversations_avg_wait_s']} "
+            f"convs={total_convs} budget={m['llm_budget']['target_per_sim_hour']}/"
+            f"{m['llm_budget']['actual_calls_per_sim_hour']} orphans={orphans}",
+            flush=True,
+        )
+        self.assertLessEqual(max(depths), stub.queue_max)
+        self.assertLessEqual(max(depths), 4)
+        shown, discarded = m["llm_conversations_shown"], m["llm_conversations_discarded"]
+        self.assertGreater(shown, 0, "expected some LLM conversations")
+        self.assertGreaterEqual(shown / (shown + discarded), 0.95)
+        self.assertEqual(orphans, 0)
+        self.assertGreater(m["llm_budget"]["target_per_sim_hour"], 0)
+        # The pair is never held longer than the timeout plus playback.
+        self.assertLessEqual(m["llm_conversations_avg_wait_s"], sim.conv_timeout_s)
+        self.assertEqual(sim.plan_metrics()["activity_location_mismatches"], 0)
+
+    def test_v03_12_agents_speed_2_latency_2(self):
+        self._run(12, 2, 2.0)
+
+    def test_v03_12_agents_speed_5_latency_2(self):
+        self._run(12, 5, 2.0)
+
+    def test_v03_25_agents_speed_2_latency_2(self):
+        self._run(25, 2, 2.0)
+
+    def test_v03_25_agents_speed_5_latency_2(self):
+        self._run(25, 5, 2.0)
+
+    def test_v03_12_agents_speed_2_latency_6(self):
+        self._run(12, 2, 6.0)
+
+    def test_v03_12_agents_speed_5_latency_6(self):
+        self._run(12, 5, 6.0)
+
+    def test_v03_25_agents_speed_2_latency_6(self):
+        self._run(25, 2, 6.0)
+
+    def test_v03_25_agents_speed_5_latency_6(self):
+        self._run(25, 5, 6.0)
+
+    def test_v03_health_reports_metrics(self):
+        llm = LocalLLMClient(enabled=False)
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=LocalEmbedder("/nonexistent"), seed=3)
+        TinyvilleHandler.sim = sim
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), TinyvilleHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                h = json.loads(r.read().decode())
+            self.assertEqual(h["version"], "0.3")
+            for key in ("llm_conversations_shown", "llm_conversations_discarded",
+                        "llm_conversations_avg_wait_s", "llm_budget"):
+                self.assertIn(key, h)
+                self.assertIn(key, h["llm"])
+            self.assertIn("target_per_sim_hour", h["llm_budget"])
+            self.assertIn("actual_calls_per_sim_hour", h["llm_budget"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
 

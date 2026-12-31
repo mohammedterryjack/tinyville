@@ -60,10 +60,13 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
             llm_s["healthy"] = self.sim.llm.healthy
             llm_s.update(self.sim.plan_metrics())
             llm_s["conversations"] = dict(self.sim.conv_counts)
+            conv_metrics = self.sim.llm_conversation_metrics()
+            llm_s.update(conv_metrics)
             self._send_json({
+                **conv_metrics,
                 "status": "ok",
                 "app": "tinyville",
-                "version": "0.2",
+                "version": "0.3",
                 "sim_min": self.sim.sim_min,
                 "day": self.sim._day() + 1,
                 "speed": self.sim.speed,
