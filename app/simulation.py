@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import random
 import re
 import threading
@@ -635,6 +636,10 @@ class TinyvilleSimulation:
         self._stop = True
         if self._ticker_thread:
             self._ticker_thread.join(timeout=2.0)
+        state = self.__dict__.get("_reflection_work")
+        if state is not None and state["thread"] is not None:
+            state["jobs"].put(None)
+            state["thread"].join(timeout=2.0)
         self.llm.stop()
 
     @staticmethod
@@ -867,6 +872,8 @@ class TinyvilleSimulation:
             self.llm_conv_stats = self._new_llm_conv_stats()
             self.prefetches.clear()
             self._pending_reflections = []
+            if self.__dict__.get("_reflection_work") is not None:
+                self._reflection_work["backlog"].clear()
             self._budget_tokens = 1.0
             self._budget_t = time.monotonic()
             self._budget_target_integral = 0.0
@@ -1061,13 +1068,9 @@ class TinyvilleSimulation:
             if self.llm.enabled:
                 self._maybe_request_intents(day_idx, mod)
 
-            # 4. Nightly reflection in code
-            if mod >= 21 * 60 + 30:
-                for name in self.agent_order:
-                    ag = self.agents[name]
-                    if ag.reflected_day != day_idx:
-                        ag.reflected_day = day_idx
-                        self._reflect(ag, day_idx)
+            # 4. Nightly reflection: background worker in live mode,
+            # otherwise one resident per tick for deterministic manual stepping.
+            self._nightly_reflection_tick(day_idx, mod)
 
             # 5. Encounters (with LLM replies pre-fetched for pairs about to meet)
             if self.sim_min % 3 == 0:
@@ -1350,8 +1353,7 @@ class TinyvilleSimulation:
         # Only start a live LLM conversation if the model can begin it promptly,
         # so the reply lands well inside the real-time timeout.
         load, slots = self._llm_load()
-        interviewing = any(getattr(c, "_interviews_active", 0) > 0 for c in (
-            getattr(self.llm, "gpu", self.llm),))
+        interviewing = getattr(self.llm, "_interviews_active", 0) > 0
         if load >= slots or interviewing:
             self.budget_stats["template_busy"] += 1
             return False
@@ -1801,11 +1803,8 @@ class TinyvilleSimulation:
         if ok:
             self.intent_batches += 1
             if self.llm_adaptive:
-                routed = getattr(self.llm, "_pick_readonly", None)
-                on_cpu = callable(routed) and getattr(self.llm, "cpu", None) is not None and routed("daily_intent") is getattr(self.llm, "cpu", None)
-                if not on_cpu:
-                    self._refresh_budget()
-                    self._budget_tokens = max(-2.0, self._budget_tokens - 1.0)
+                self._refresh_budget()
+                self._budget_tokens = max(-2.0, self._budget_tokens - 1.0)
             for ag in batch:
                 ag.intent_requested_day = day_idx
 
@@ -1829,21 +1828,112 @@ class TinyvilleSimulation:
             self._take_budget()
             self.budget_stats["reflect_llm"] += 1
 
-    def _reflect(self, ag: Agent, day_idx: int) -> None:
+    def _reflection_snapshot(self, ag: Agent, day_idx: int) -> Optional[Dict[str, Any]]:
         today = [n for n in ag.memory.nodes if n.created_min > self.sim_min - 16 * 60 and n.kind != "thought"]
         if len(today) < 2:
-            return
-        top = central_memories(today, top_k=2)
+            return None
+        return {
+            "today": today,
+            "first_name": ag.first_name,
+            "name_parts": {w.lower() for n in self.agent_order for w in n.split()},
+            "intent": ag.intent if ag.intent_day == day_idx and ag.intent else "",
+        }
+
+    def _compute_reflection(self, snap: Dict[str, Any]) -> Dict[str, Any]:
+        """Embedding-heavy part of a reflection. Does not change simulation state."""
+        top = central_memories(snap["today"], top_k=2)
         bits = [n.description.rstrip(".") for n in top]
         topics = keywords(bits, self.embedder, top_k=6) if bits else []
-        name_parts = {w.lower() for n in self.agent_order for w in n.split()}
-        topics = [t for t in topics if t not in name_parts and t not in ("talk", "small", "made", "told")][:3]
-        insight = f"Looking back on today, {ag.first_name} keeps thinking about: " + "; ".join(bits) + "."
+        topics = [t for t in topics if t not in snap["name_parts"] and t not in ("talk", "small", "made", "told")][:3]
+        insight = f"Looking back on today, {snap['first_name']} keeps thinking about: " + "; ".join(bits) + "."
         if topics:
             insight += " Themes: " + ", ".join(topics) + "."
-        if ag.intent_day == day_idx and ag.intent:
-            insight += f" Tomorrow: {ag.intent.rstrip('.')}."
-        ag.memory.add(insight[:260], "thought", self.sim_min, importance=6)
+        if snap["intent"]:
+            insight += f" Tomorrow: {snap['intent'].rstrip('.')}."
+        insight = insight[:260]
+        # Warm the embedding cache so storing the memory does no inference on the tick.
+        self.embedder.embed(insight.strip())
+        return {"insight": insight, "bits": bits}
+
+    def _reflection_worker(self, jobs: "queue.Queue", results: "queue.Queue") -> None:
+        while True:
+            job = jobs.get()
+            if job is None or self._stop:
+                return
+            ag, day_idx, snap = job
+            try:
+                result = self._compute_reflection(snap)
+            except Exception as exc:
+                print(f"Reflection failed for {ag.name}: {exc}", flush=True)
+                result = None
+            results.put((ag, day_idx, result))
+
+    def _nightly_reflection_tick(self, day_idx: int, mod: int) -> None:
+        state = self.__dict__.get("_reflection_work")
+        evening = mod >= 21 * 60 + 30
+        if state is None:
+            if not evening:
+                return
+            state = {"backlog": [], "jobs": queue.Queue(), "results": queue.Queue(),
+                     "thread": None, "inflight": False}
+            self._reflection_work = state
+
+        if evening:
+            for name in self.agent_order:
+                ag = self.agents[name]
+                if ag.reflected_day != day_idx:
+                    ag.reflected_day = day_idx
+                    state["backlog"].append((ag, day_idx))
+
+        # Apply at most one completed background result per tick.
+        try:
+            ag, day, result = state["results"].get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            state["inflight"] = False
+            if result is not None and self.agents.get(ag.name) is ag:
+                self._apply_reflection(ag, day, result)
+
+        if state["inflight"] or not state["backlog"]:
+            return
+
+        # Skip residents that were removed by a reset or have too little to reflect on.
+        skipped = 0
+        while state["backlog"] and skipped < 3:
+            ag, day = state["backlog"].pop(0)
+            if self.agents.get(ag.name) is not ag:
+                skipped += 1
+                continue
+            snap = self._reflection_snapshot(ag, day)
+            if snap is None:
+                skipped += 1
+                continue
+            if self._ticker_thread is not None and not self._stop:
+                if state["thread"] is None:
+                    t = threading.Thread(
+                        target=self._reflection_worker,
+                        args=(state["jobs"], state["results"]),
+                        name="nightly-reflection", daemon=True,
+                    )
+                    state["thread"] = t
+                    t.start()
+                state["inflight"] = True
+                state["jobs"].put((ag, day, snap))
+            else:
+                self._apply_reflection(ag, day, self._compute_reflection(snap))
+            break
+
+    def _reflect(self, ag: Agent, day_idx: int) -> None:
+        """Synchronous reflection for direct callers; the tick uses the spread/background path."""
+        snap = self._reflection_snapshot(ag, day_idx)
+        if snap is not None:
+            self._apply_reflection(ag, day_idx, self._compute_reflection(snap))
+
+    def _apply_reflection(self, ag: Agent, day_idx: int, result: Dict[str, Any]) -> None:
+        insight = result["insight"]
+        bits = result["bits"]
+        ag.memory.add(insight, "thought", self.sim_min, importance=6)
         self._log_feed("thought", f"{ag.first_name} reflected on the day.", [ag.name])
         if self.llm_reflections in ("0", "off", "false", "no") or not self.llm.enabled:
             return
@@ -1854,7 +1944,7 @@ class TinyvilleSimulation:
                 pending = self.__dict__.setdefault("_pending_reflections", [])
                 if len(pending) < len(self.agent_order):
                     pending.append((ag, day_idx, bits))
-                self._drain_reflections(day_idx)
+                self._drain_reflections(self._day())
             return
         if self.llm.check_health():
             if self._enqueue_reflection(ag, day_idx, bits):
@@ -1868,8 +1958,12 @@ class TinyvilleSimulation:
 
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             if res and res.get("insight"):
+                insight = str(res["insight"]).strip()[:180]
+                # Compute the embedding before taking the simulation lock.
+                self.embedder.embed(insight.strip())
                 with self._lock:
-                    ag.memory.add(str(res["insight"]).strip()[:180], "thought", self.sim_min, importance=7)
+                    if self.agents.get(ag.name) is ag:
+                        ag.memory.add(insight, "thought", self.sim_min, importance=7)
 
         return bool(self.llm.enqueue(
             priority=3,
