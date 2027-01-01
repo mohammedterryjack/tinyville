@@ -1,10 +1,29 @@
 #!/bin/sh
-# Starts local llama.cpp CUDA server (Qwen3-1.7B Q4_K_M), then the Tinyville web server.
+# Starts local llama.cpp CUDA server (Qwen3 Q4_K_M, 1.7B or 4B), then the Tinyville web server.
 # Tinyville starts immediately on PORT (default 8093) so /health responds while llama loads.
 set -eu
 export LLAMA_URL="${LLAMA_URL:-http://127.0.0.1:8092}"
 LLAMA_PORT="${LLAMA_URL##*:}"
-MODEL_PATH="${MODEL_PATH:-/app/models/llm/Qwen3-1.7B-Q4_K_M.gguf}"
+# LLM_MODEL selects the language model: "1.7b" (default) or "4b".
+# An explicit MODEL_PATH still wins, for a model stored somewhere else.
+LLM_MODEL="${LLM_MODEL:-1.7b}"
+case "$(echo "$LLM_MODEL" | tr 'A-Z' 'a-z')" in
+  4b|qwen3-4b|qwen3-4b-q4_k_m)
+    MODEL_FILE="Qwen3-4B-Q4_K_M.gguf"; MODEL_LABEL="Qwen3-4B-Q4_K_M"; MODEL_TIMEOUT=120 ;;
+  1.7b|qwen3-1.7b|qwen3-1.7b-q4_k_m)
+    MODEL_FILE="Qwen3-1.7B-Q4_K_M.gguf"; MODEL_LABEL="Qwen3-1.7B-Q4_K_M"; MODEL_TIMEOUT=45 ;;
+  *)
+    echo "ERROR unknown LLM_MODEL=${LLM_MODEL}; use 1.7b or 4b" >&2; exit 1 ;;
+esac
+if [ -z "${MODEL_PATH:-}" ]; then
+  MODEL_PATH="/app/models/llm/${MODEL_FILE}"
+fi
+export LLM_MODEL_NAME="${LLM_MODEL_NAME:-$MODEL_LABEL}"
+# The 4B generates more slowly, so give each call longer before the HTTP timeout.
+export LLM_TIMEOUT_S="${LLM_TIMEOUT_S:-$MODEL_TIMEOUT}"
+if [ "${START_LLAMA:-1}" = "1" ] && [ ! -f "$MODEL_PATH" ]; then
+  echo "ERROR model file not found: $MODEL_PATH" >&2; exit 1
+fi
 LLAMA_PID=""
 APP_PID=""
 STOPPING=0

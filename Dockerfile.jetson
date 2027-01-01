@@ -35,9 +35,8 @@ LABEL org.opencontainers.image.source="https://github.com/mohammedterryjack/tiny
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV PYTHONUNBUFFERED=1 \
-    MODEL_PATH=/app/models/llm/Qwen3-1.7B-Q4_K_M.gguf \
+    LLM_MODEL=1.7b \
     EMBED_MODEL_DIR=/app/models/minilm \
-    LLM_MODEL_NAME=Qwen3-1.7B-Q4_K_M \
     LLAMA_URL=http://127.0.0.1:8092 \
     LLAMA_HOST=127.0.0.1 \
     LLAMA_NGL=99 \
@@ -71,6 +70,9 @@ WORKDIR /app
 RUN mkdir -p /app/models/llm /app/models/minilm /app/data \
  && wget -qO /app/models/llm/Qwen3-1.7B-Q4_K_M.gguf \
     "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf" \
+ && wget -qO /app/models/llm/Qwen3-4B-Q4_K_M.gguf \
+    "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf" \
+ && echo "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5  /app/models/llm/Qwen3-4B-Q4_K_M.gguf" | sha256sum -c - \
  && wget -qO /app/models/minilm/model_quantized.onnx \
     "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model_quantized.onnx" \
  && wget -qO /app/models/minilm/vocab.txt \
