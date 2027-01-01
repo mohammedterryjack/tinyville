@@ -640,6 +640,7 @@ class LocalLLMClient:
         self.enabled = enabled and os.environ.get("LLM_DISABLED", "0") != "1"
         self.timeout_s = float(os.environ.get("LLM_TIMEOUT_S", "45"))
         self.queue_max = None  # Backpressure slows the simulation clock instead of dropping work.
+        # v0.5.1: depth split into jobs not yet started and jobs a worker is running.
         self._lock = threading.Lock()
         self._pq: List[_LLMJob] = []
         self._pending_keys: set = set()
@@ -1035,11 +1036,12 @@ class LocalLLMClient:
             self.fail_safes[job.job_type] = self.fail_safes.get(job.job_type, 0) + 1
         return None
 
-    def call_sync_with_retries(self, job_type: str, user: str, schema: Dict[str, Any], max_tokens: int) -> Optional[Dict[str, Any]]:
+    def call_sync_with_retries(self, job_type: str, user: str, schema: Dict[str, Any], max_tokens: int,
+                               validator: Optional[Callable[[Dict[str, Any]], bool]] = None) -> Optional[Dict[str, Any]]:
         job = _LLMJob(
             priority=0, seq=0, job_key="interview", job_type=job_type,
             system_prompt=SYSTEM_PREFIX, user_prompt=user, schema_name=job_type,
-            schema=schema, max_tokens=max_tokens, callback=lambda res: None,
+            schema=schema, max_tokens=max_tokens, callback=lambda res: None, validator=validator,
         )
         return self._generate_with_retries(job)
 
@@ -1120,6 +1122,7 @@ class LocalLLMClient:
                 "queue_depth": len(self._pq),
                 "queue_max": self.queue_max,
                 "max_queue_depth": self.max_queue_depth,
+                "running": self._running,
                 "queued_by_type": queued_by_type,
                 "total_calls": self.total_calls,
                 "valid_json_calls": self.valid_json_calls,

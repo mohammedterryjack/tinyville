@@ -70,7 +70,7 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
                 **conv_metrics,
                 "status": "ok",
                 "app": "tinyville",
-                "version": "0.5.0",
+                "version": "0.5.1",
                 "sim_min": self.sim.sim_min,
                 "day": self.sim._day() + 1,
                 "speed": self.sim.speed,
@@ -80,6 +80,11 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
                 "llm": llm_s,
                 "spread": [{k: v for k, v in x.items() if k != "agents"} for x in self.sim.spread_metrics()],
                 "perf": self.sim.perf_metrics(),
+                "sim_errors": self.sim.ticker_metrics(),
+                "llm_queue": {
+                    "limit": self.sim.llm_queue_limit,
+                    "deferred_submissions": self.sim.queue_deferred,
+                },
                 "memory": self.sim.memory_metrics(),
                 "embedder": self.sim.embedder.backend,
             })

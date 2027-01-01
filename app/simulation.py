@@ -342,7 +342,7 @@ def is_english(text: str) -> bool:
 def clean_model_text(text: Any) -> str:
     t = str(text or "").strip()
     t = t.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
-    return re.sub(r"s+", " ", t).strip()
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def is_fragment(text: str, min_words: int = 2) -> bool:
@@ -692,6 +692,10 @@ class TinyvilleSimulation:
         # v0.5: every LLM role waits for the model. Load only slows the simulation clock.
         self.intent_batch = max(1, min(6, _env_int("LLM_INTENT_BATCH", 5)))
         self.clock_backlog_max = max(1, _env_int("SIM_LLM_BACKLOG_MAX", 4))
+        # v0.5.1: new background work is not submitted while this many jobs are already queued.
+        # Nothing is dropped; the residents simply ask again on a later tick.
+        self.llm_queue_limit = max(2, _env_int("LLM_QUEUE_LIMIT", 8))
+        self.queue_deferred = 0
         self.llm_conv_enabled = True if self.llm.enabled else False
         self.llm_reflections = "1" if self.llm.enabled else "0"
         self.llm_adaptive = False
@@ -768,6 +772,15 @@ class TinyvilleSimulation:
         self.reset(self.agent_count)
 
     # ------------------------------------------------------------------ waiting and clock
+    def _queue_full_for_new_work(self) -> bool:
+        if not self.llm.enabled:
+            return False
+        depth = self.llm.queue_depth()
+        if depth >= self.llm_queue_limit:
+            self.queue_deferred += 1
+            return True
+        return False
+
     def _llm_enqueue(self, agents, **kw) -> bool:
         """Track which residents are waiting, and ignore replies from a previous town."""
         self._wait_seq += 1
@@ -1433,6 +1446,36 @@ class TinyvilleSimulation:
             if dtick > self._tick_max_s:
                 self._tick_max_s = dtick
 
+    @staticmethod
+    def _rsvp_result_ok(res: Dict[str, Any]) -> bool:
+        for item in res.get("decisions", []):
+            reason = clean_model_text(item.get("reason")) if isinstance(item, dict) else ""
+            if reason and (not is_english(reason) or is_fragment(reason, min_words=1)):
+                return False
+        return True
+
+    @staticmethod
+    def _reflection_result_ok(res: Dict[str, Any]) -> bool:
+        return good_text(res.get("insight"), min_words=3)
+
+    @staticmethod
+    def _intent_result_ok(res: Dict[str, Any]) -> bool:
+        for item in res.get("plans", []) or []:
+            if not isinstance(item, dict) or not good_text(item.get("intent"), min_words=2):
+                return False
+            act = clean_model_text(item.get("override_activity"))
+            if act and act.lower() != "none" and (not is_english(act) or is_fragment(act, min_words=1)):
+                return False
+        return True
+
+    @staticmethod
+    def _destination_result_ok(res: Dict[str, Any]) -> bool:
+        for item in res.get("choices", []) or []:
+            act = clean_model_text(item.get("activity")) if isinstance(item, dict) else ""
+            if not act or not is_english(act) or is_fragment(act, min_words=1):
+                return False
+        return True
+
     # ------------------------------------------------------------------ encounters
     def _check_encounters(self, mod: int, day_idx: int) -> None:
         # Waiting or playing LLM conversations must not prevent other residents
@@ -1475,6 +1518,8 @@ class TinyvilleSimulation:
                 if pair in self._pending_decide_pairs:
                     continue
                 if self.llm.enabled:
+                    if self._queue_full_for_new_work():
+                        break
                     self._enqueue_decide_to_talk(a, b, day_idx)
                     break
                 # Explicit LLM-disabled mode only.
@@ -1915,7 +1960,7 @@ class TinyvilleSimulation:
         day_idx: int,
     ) -> None:
         self._note_role("conversation", "completed")
-        summary = str(res.get("summary") or "").strip()[:140]
+        summary = clean_model_text(res.get("summary"))
         if not summary:
             summary = "..."
         conv.summary = summary
@@ -1927,7 +1972,7 @@ class TinyvilleSimulation:
         mem_entry = (
             f"{summary} ({first.first_name}: \"{turns[0]['text']}\" / "
             f"{second.first_name}: \"{turns[1]['text']}\")"
-        )[:260]
+        )
         if not self.legacy_diffusion:
             first.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=second.name, llm_scored=poig is not None)
             second.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=first.name, llm_scored=poig is not None)
@@ -2021,17 +2066,19 @@ class TinyvilleSimulation:
         mem_txt = "; ".join(m.description[:110] for m in mems) or "nothing special"
         rel_note = self.relationships.get_note(speaker.name, listener.name)
         note_txt = f" Relationship note: {rel_note}." if rel_note else ""
-        last = speaker.pair_last_chat.get(listener.name)
+        last = conv.started_min if speaker.pair_last_chat.get(listener.name) == conv.started_min else speaker.pair_last_chat.get(listener.name)
+        if last == conv.started_min:
+            last = None
         dt = self.current_datetime()
         if chat:
-            chat_txt = "\\n".join(
+            chat_txt = "\n".join(
                 f"{self.agents[t['speaker']].first_name if t['speaker'] in self.agents else t['speaker']}: {t['text']}"
                 for t in chat
             )
         else:
             chat_txt = "[The conversation has not started yet -- start it!]"
         prev_txt = ""
-        if last is not None and not chat:
+        if last is not None and not chat and last < conv.started_min:
             prev_txt = f" {speaker.first_name} and {listener.first_name} talked earlier ({self.sim_min - last} min ago)."
         lines = [
             f"Here is a brief description of {speaker.name}.",
@@ -2056,7 +2103,7 @@ class TinyvilleSimulation:
                 "rsvp ('none' unless the conversation discusses attending Isabella's party; the invited person may attend, decline, or maybe)."
             )
         lines.append('Return JSON: {"utterance": "...", "end": true/false}' + (" plus those fields." if final else "."))
-        return "\\n".join(lines)
+        return "\n".join(lines)
 
     @staticmethod
     def _clean_utterance(text: Any, speaker: Agent, listener: Agent) -> str:
@@ -2367,6 +2414,8 @@ class TinyvilleSimulation:
         ]
         if not pending:
             return
+        if self._queue_full_for_new_work():
+            return
         # At most one batch per tick keeps embeddings from making a long tick.
         self._enqueue_intent_batch(pending[: self.intent_batch], day_idx)
 
@@ -2470,6 +2519,7 @@ class TinyvilleSimulation:
             schema_name="daily_plans",
             schema=schema,
             max_tokens=40 + 72 * len(batch),
+            validator=self._intent_result_ok,
             callback=on_done,
                     )
         if ok:
@@ -2498,6 +2548,8 @@ class TinyvilleSimulation:
             cands.append((ag, idx))
             if len(cands) >= self.intent_batch:
                 break
+        if cands and self._queue_full_for_new_work():
+            return
         if cands:
             slot = day_idx * 24 + mod // 60
             self._dest_last_slot = slot
@@ -2584,6 +2636,7 @@ class TinyvilleSimulation:
             schema_name="destinations",
             schema=schema,
             max_tokens=30 + 45 * len(batch),
+            validator=self._destination_result_ok,
             callback=on_done,
         )
 
@@ -2592,6 +2645,8 @@ class TinyvilleSimulation:
 
     def _maybe_request_poignancy(self) -> None:
         if not self._poignancy_buffer or not self.llm.enabled:
+            return
+        if self._queue_full_for_new_work():
             return
         size = 12 if self.agent_count > 12 else 6
         batch = self._poignancy_buffer[:size]
@@ -2663,7 +2718,7 @@ class TinyvilleSimulation:
                 )
             )
         ]
-        if not cands:
+        if not cands or self._queue_full_for_new_work():
             return
         batch = cands[: self.intent_batch]
         names = [ag.name for ag in batch]
@@ -2709,7 +2764,7 @@ class TinyvilleSimulation:
                         continue
                     aname = str(item.get("agent") or "")
                     ans = str(item.get("rsvp") or "").strip().lower()
-                    reason = str(item.get("reason") or "").strip()[:80]
+                    reason = clean_model_text(item.get("reason"))
                     ag = self.agents.get(aname)
                     if ag is None or not ag.knows_party or ag.name == "Isabella Rodriguez":
                         continue
@@ -2742,6 +2797,7 @@ class TinyvilleSimulation:
             schema_name="rsvp",
             schema=schema,
             max_tokens=40 + 36 * len(batch),
+            validator=self._rsvp_result_ok,
             callback=on_done,
         )
         if not ok:
@@ -2769,6 +2825,8 @@ class TinyvilleSimulation:
         pending = self.__dict__.setdefault("_pending_reflections", [])
         pending[:] = [x for x in pending if self.agents.get(x[0].name) is x[0]]
         if not pending or not self.llm.enabled:
+            return
+        if self._queue_full_for_new_work():
             return
         ag, day, bits = pending[0]
         if self._enqueue_reflection(ag, day, bits):
@@ -2908,7 +2966,7 @@ class TinyvilleSimulation:
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             valid = bool(res and isinstance(res.get("insight"), str) and res["insight"].strip())
             # Stanford insight_and_guidance fail-safe.
-            insight = str(res["insight"]).strip()[:180] if valid else "I am hungry"
+            insight = clean_model_text(res["insight"]) if valid else "I am hungry"
             self.embedder.embed(insight.strip())
             with self._lock:
                 self._note_role("reflection", "completed" if valid else "fallbacks")
@@ -2927,6 +2985,7 @@ class TinyvilleSimulation:
             schema_name="reflection",
             schema=REFLECTION_SCHEMA,
             max_tokens=60,
+            validator=self._reflection_result_ok,
             callback=on_done,
         ))
 
@@ -2981,7 +3040,8 @@ class TinyvilleSimulation:
             # Player questions are top priority: synchronous, never queued behind sim jobs.
             retry = getattr(self.llm, "call_sync_with_retries", None)
             if callable(retry):
-                res = retry("interview", user, INTERVIEW_SCHEMA, 90)
+                res = retry("interview", user, INTERVIEW_SCHEMA, 90,
+                            validator=lambda r: good_text(r.get("reply"), min_words=1))
             else:
                 res = self.llm.call_sync("interview", SYSTEM_PREFIX, user, "interview", INTERVIEW_SCHEMA, max_tokens=90)
         with self._lock:

@@ -249,7 +249,8 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
                 self.assertTrue(a.current_activity.startswith("chatting"))
             sim.paused = True
             sim.start_background_ticker()
-            end = time.time() + 5
+            # v0.5.1: iterative conversations take up to 4 turns, each 1.2 s with this stub.
+            end = time.time() + 12
             while time.time() < end and conv.conv_id in sim.conversations:
                 time.sleep(0.05)
             with sim._lock:
@@ -301,7 +302,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.5.0")
+            self.assertEqual(h["version"], "0.5.1")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_throttle"):
                 self.assertIn(key, h)
@@ -783,7 +784,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-                self.assertEqual(h["version"], "0.5.0")
+                self.assertEqual(h["version"], "0.5.1")
                 self.assertIn("roles", h["llm"])
                 for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
                     self.assertIn(role, h["llm"]["roles"])
