@@ -91,3 +91,9 @@
 - Invalid or unusable conversation output is retried under the same Stanford attempt limit. Only after those attempts is the "Hi!" / "Hi!" fail-safe used and counted in `llm.fail_safes`.
 - Generated text is constrained to English by the grammar. Other languages, fragments and leaked narration cause a retry. Saved conversation memories are no longer cut at a fixed character limit.
 - New background jobs are deferred, not dropped, while 8 jobs are queued (`LLM_QUEUE_LIMIT`). Ongoing conversations can still queue their next turn. v0.5 had no hard queue cap; the observed peak of 26 occurred before midnight.
+
+**v0.5.1 to v0.5.2 (party attendance comes from planning)**
+- Removed the separate RSVP call. As in Stanford's simulation, whether a resident goes to the party is decided by the resident's own daily plan. The daily planning prompt follows Stanford's daily_planning_v6 wording ("plan today in broad-strokes", "If there is any scheduling information in the statements, be as specific as possible"). The plan is returned as structured blocks (hour, sector, activity).
+- After a conversation, the closing turn also writes a planning thought, following Stanford's planning_thought_on_convo. This is one extra field, so it costs no extra call. The thought is stored as "For <name>'s planning: ..." with high importance, and daily planning and replanning retrieve it.
+- A resident revises the rest of the day (at most twice a day) when a planning thought mentions an event scheduled for later that day. Hearing about the party no longer decides attendance.
+- Text completeness: prompt memories are shortened at word boundaries, so fragments such as "At la" are no longer copied into speech. Short cut-off lines and replies that repeat the other person's exact sentence are rejected and retried. Activity text is no longer cut at 48 characters, and placeholder activities such as "none" are rejected.
