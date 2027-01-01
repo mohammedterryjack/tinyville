@@ -110,17 +110,17 @@ def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
         "properties": {
             "turns": {
                 "type": "array",
-                "items": {"type": "string"},
+                "items": {"type": "string", "maxLength": 110},
                 "minItems": 2,
                 "maxItems": 2,
             },
-            "summary": {"type": "string"},
+            "summary": {"type": "string", "maxLength": 100},
             "mentions_party": {"type": "boolean"},
             "mentions_mayor": {"type": "boolean"},
             "rsvp": {"type": "string", "enum": ["none", "attend", "decline", "maybe"]},
             "replan_sector": {"type": "string", "enum": sector_enum},
             "rel_delta": {"type": "string", "enum": ["warmer", "neutral", "cooler"]},
-            "rel_note": {"type": "string"},
+            "rel_note": {"type": "string", "maxLength": 60},
             "poignancy": {"type": "integer", "minimum": 1, "maximum": 10},
         },
         "required": [
@@ -133,8 +133,12 @@ def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
 
 def decide_to_talk_grammar() -> str:
     """Whitespace-free GBNF grammar for decide_to_talk (~14-16 output tokens, Oakwood pattern)."""
+    # GBNF string literals need escaped double quotes.
+    start = json.dumps('{"talk":')
+    middle = json.dumps(',"topic":"')
+    end = json.dumps('"}')
     return (
-        'root ::= "{\"talk\":" bool ",\"topic\":\"" topic "\"}"\n'
+        f"root ::= {start} bool {middle} topic {end}\n"
         'bool ::= "true" | "false"\n'
         'topic ::= "none" | "party" | "mayor" | "memory" | "smalltalk"\n'
     )
@@ -162,7 +166,7 @@ def destination_batch_schema(
                         "agent": {"type": "string", "enum": list(agents)},
                         "sector": {"type": "string", "enum": sector_enum},
                         "arena": {"type": "string", "enum": arena_enum},
-                        "activity": {"type": "string"},
+                        "activity": {"type": "string", "maxLength": 48},
                     },
                     "required": ["agent", "sector", "arena", "activity"],
                     "additionalProperties": False,
@@ -188,11 +192,11 @@ def daily_plan_batch_schema(n: int, valid_sectors: Sequence[str]) -> Dict[str, A
                 "items": {
                     "type": "object",
                     "properties": {
-                        "intent": {"type": "string"},
+                        "intent": {"type": "string", "maxLength": 70},
                         "wake_hour": {"type": "integer", "enum": [6, 7, 8, 9]},
                         "override_hour": {"type": "integer", "enum": [0, 9, 11, 13, 15, 17, 19]},
                         "override_sector": {"type": "string", "enum": sector_enum},
-                        "override_activity": {"type": "string"},
+                        "override_activity": {"type": "string", "maxLength": 48},
                         "party_rsvp": {"type": "string", "enum": ["none", "attend", "decline"]},
                     },
                     "required": [
@@ -233,6 +237,77 @@ def poignancy_batch_schema(ids: Sequence[int]) -> Dict[str, Any]:
         "required": ["scores"],
         "additionalProperties": False,
     }
+
+
+def compact_json_grammar(schema: Dict[str, Any]) -> str:
+    """Convert the simulation's JSON schemas to GBNF without insignificant whitespace."""
+    rules: Dict[str, str] = {}
+
+    def lit(text: str) -> str:
+        return json.dumps(text, ensure_ascii=False)
+
+    def build(s: Dict[str, Any]) -> str:
+        if "enum" in s:
+            expr = " | ".join(lit(json.dumps(v, ensure_ascii=False, separators=(",", ":"))) for v in s["enum"])
+        else:
+            typ = s.get("type")
+            if typ == "object":
+                parts: List[str] = []
+                for i, (key, value) in enumerate(s.get("properties", {}).items()):
+                    prefix = ("{" if i == 0 else ",") + json.dumps(key, ensure_ascii=False) + ":"
+                    parts.extend([lit(prefix), build(value)])
+                if not parts:
+                    parts = [lit("{")]
+                parts.append(lit("}"))
+                expr = " ".join(parts)
+            elif typ == "array":
+                item = build(s["items"])
+                lo = s.get("minItems", 0)
+                hi = s.get("maxItems", max(lo, 6))
+                if hi == 0:
+                    expr = lit("[]")
+                elif lo == hi:
+                    seq = [item]
+                    for _ in range(1, hi):
+                        seq.extend([lit(","), item])
+                    expr = " ".join([lit("[")] + seq + [lit("]")])
+                else:
+                    closing = lit("]")
+                    # Choose whether to close or add another item.
+                    end_name = "r%d" % (len(rules) + 1)
+                    rules[end_name] = closing
+                    states = {hi: end_name}
+                    for k in range(hi - 1, -1, -1):
+                        name = "r%d" % (len(rules) + 1)
+                        rules[name] = ""
+                        add = ("" if k == 0 else lit(",") + " ") + item + " " + states[k + 1]
+                        rules[name] = (closing + " | " + add) if k >= lo else add
+                        states[k] = name
+                    expr = lit("[") + " " + states[0]
+            elif typ == "string":
+                limit = min(int(s.get("maxLength", 120)), 160)
+                minimum = int(s.get("minLength", 0))
+                expr = lit('"') + " json-char{%d,%d} " % (minimum, limit) + lit('"')
+            elif typ == "boolean":
+                expr = lit("true") + " | " + lit("false")
+            elif typ == "integer":
+                lo, hi = int(s.get("minimum", 0)), int(s.get("maximum", 23))
+                expr = " | ".join(lit(str(v)) for v in range(lo, hi + 1))
+            else:
+                raise ValueError("Unsupported schema type: %r" % (typ,))
+        for name, existing in rules.items():
+            if existing == expr:
+                return name
+        name = "r%d" % (len(rules) + 1)
+        rules[name] = expr
+        return name
+
+    root = build(schema)
+    lines = ["root ::= " + root]
+    lines.extend(f"{name} ::= {expr}" for name, expr in rules.items())
+    if any("json-char" in expr for expr in rules.values()):
+        lines.append(r'''json-char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]''')
+    return "\n".join(lines) + "\n"
 
 
 def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
@@ -582,6 +657,8 @@ class LocalLLMClient:
             "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        if not grammar and job_type in ("conversation", "daily_intent", "destination", "poignancy") and schema.get("properties"):
+            grammar = compact_json_grammar(schema)
         if grammar:
             # Custom GBNF only (Oakwood pattern: avoid optional-whitespace schema bloat).
             payload["grammar"] = grammar

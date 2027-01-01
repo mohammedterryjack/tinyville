@@ -727,6 +727,8 @@ class TestV04FaithfulRoles(unittest.TestCase):
             if jtype == "decide_to_talk":
                 self.assertIsNotNone(grammar)
                 self.assertIn("smalltalk", grammar)
+                self.assertIn(r'"{\"talk\":"', grammar)
+                self.assertIn(r'",\"topic\":\"', grammar)
                 return next(decisions)
             if jtype == "conversation":
                 return {
@@ -845,5 +847,37 @@ class TestV04FaithfulRoles(unittest.TestCase):
                     llm._lock.release()
                 self.assertTrue(acquired, "drop callback ran while holding the queue lock")
             self.assertTrue(dropped.wait(2.0))
+        finally:
+            llm.stop()
+
+    def test_v04_structured_roles_send_compact_grammars(self):
+        import io
+        from unittest.mock import patch
+        from app.llm import conversation_schema, daily_plan_batch_schema, destination_batch_schema, poignancy_batch_schema
+
+        llm = LocalLLMClient(enabled=True, workers=1)
+        sent = []
+
+        def fake_open(req, timeout=None):
+            sent.append(json.loads(req.data))
+            return io.BytesIO(json.dumps({"choices": [{"message": {"content": "{\"ok\":true}"}}]}).encode())
+
+        cases = [
+            ("conversation", conversation_schema(["Hobbs Cafe", "Oak Hill College"])),
+            ("daily_intent", daily_plan_batch_schema(2, ["Hobbs Cafe"])),
+            ("destination", destination_batch_schema(["Maria Lopez"], ["Hobbs Cafe"], ["cafe"])),
+            ("poignancy", poignancy_batch_schema([1, 2])),
+        ]
+        try:
+            with patch.object(llm, "check_health", return_value=True), patch("urllib.request.urlopen", side_effect=fake_open):
+                for role, schema in cases:
+                    self.assertEqual(llm.call_sync(role, "s", "u", role, schema, 200), {"ok": True})
+            self.assertEqual(len(sent), len(cases))
+            for payload in sent:
+                self.assertNotIn("response_format", payload)
+                grammar = payload["grammar"]
+                self.assertTrue(grammar.startswith("root ::= "))
+            self.assertIn("Hobbs Cafe", sent[0]["grammar"])
+            self.assertIn("Oak Hill College", sent[0]["grammar"])
         finally:
             llm.stop()

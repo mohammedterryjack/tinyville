@@ -1682,7 +1682,7 @@ class TinyvilleSimulation:
             f"at {place or 'Smallville'}; they are {rel_desc}.{topic_hint}\n"
             f"{first.first_name}'s memories: {a_mem_txt}\n"
             f"{second.first_name}'s memories: {b_mem_txt}\n"
-            f"Return JSON: 2 natural spoken lines (under 14 words each, no speaker labels), a 1-sentence summary, "
+            f"Return JSON: a dialogue of exactly 2 short lines. The first line is spoken by the first character directly to the second, and the second line is the second character's reply. Use first and second person (I and you), under 14 words each, no speaker labels, a 1-sentence summary, "
             f"mentions_party/mentions_mayor booleans (true ONLY if actually mentioned), rsvp (attend/decline/maybe/none — "
             f"characters may decline if busy or uninterested), replan_sector ('stay' unless changing plans), "
             f"rel_delta (warmer/neutral/cooler), short rel_note (under 8 words), and poignancy (1-10)."
@@ -1894,7 +1894,7 @@ class TinyvilleSimulation:
             user_prompt=user,
             schema_name="conversation",
             schema=schema,
-            max_tokens=150,
+            max_tokens=240,
             callback=on_done,
             stale=is_stale,
             on_drop=on_drop,
@@ -2195,7 +2195,7 @@ class TinyvilleSimulation:
             user_prompt=user,
             schema_name="daily_plans",
             schema=schema,
-            max_tokens=50 + 48 * len(batch),
+            max_tokens=40 + 72 * len(batch),
             callback=on_done,
             stale=lambda: self._day() != day_idx,
             on_drop=on_drop,
@@ -2299,7 +2299,7 @@ class TinyvilleSimulation:
             user_prompt=user,
             schema_name="destinations",
             schema=schema,
-            max_tokens=30 + 24 * len(batch),
+            max_tokens=30 + 45 * len(batch),
             callback=on_done,
             stale=lambda: self._day() != day_idx,
             on_drop=on_drop,
@@ -2359,7 +2359,7 @@ class TinyvilleSimulation:
             user_prompt=user,
             schema_name="poignancy",
             schema=schema,
-            max_tokens=16 + 10 * len(batch),
+            max_tokens=20 + 20 * len(batch),
             callback=on_done,
             on_drop=on_drop,
         )
