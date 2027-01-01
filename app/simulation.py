@@ -649,7 +649,7 @@ class TinyvilleSimulation:
         # "1": always, "0": never.
         self.llm_reflections = os.environ.get("LLM_REFLECTIONS", "auto").strip().lower()
         self.llm_adaptive = os.environ.get("LLM_ADAPTIVE", "1") == "1"
-        self.budget_fraction = min(0.9, max(0.05, _env_float("LLM_BUDGET_FRACTION", 0.45)))
+        self.budget_fraction = min(0.9, max(0.05, _env_float("LLM_BUDGET_FRACTION", 0.80 if self.agent_count > 12 else 0.45)))
         self.latency_default_s = max(0.2, _env_float("LLM_LATENCY_DEFAULT_S", 2.5))
         self.llm_prefetch = os.environ.get("LLM_PREFETCH", "1") == "1"
         self.prefetch_ttl_s = max(5.0, _env_float("LLM_PREFETCH_TTL_S", 45.0))
@@ -943,7 +943,7 @@ class TinyvilleSimulation:
                 # Real-time deadlines apply whether the simulation is paused or running.
                 if self.conversations or self.prefetches:
                     self._update_realtime_paused()
-                if self.paused or self.speed <= 0:
+                if self.paused or self.speed <= 0 or self.__dict__.get("_waiting_for_model", False):
                     continue
                 self._sim_accum += dt * self.speed
                 steps = int(self._sim_accum)
@@ -967,6 +967,8 @@ class TinyvilleSimulation:
         with self._lock:
             if agent_count is not None:
                 self.agent_count = max(1, min(len(self.all_specs), int(agent_count)))
+                if "LLM_BUDGET_FRACTION" not in os.environ:
+                    self.budget_fraction = 0.80 if self.agent_count > 12 else 0.45
             self.rng = random.Random(self.seed)
             self.sim_min = 0
             self._sim_accum = 0.0
@@ -1262,6 +1264,9 @@ class TinyvilleSimulation:
                     and (has_potential_news or first_meeting)
                     and self._gpu_has_free_slot()
                     and self._budget_available()
+                    and (self.agent_count <= 12 or not any(
+                        c.realtime and c.llm_state == "queued" for c in self.conversations.values()
+                    ))
                 ):
                     if self._enqueue_decide_to_talk(a, b, day_idx):
                         break
@@ -1526,7 +1531,21 @@ class TinyvilleSimulation:
             potential_news = bool(self._news_between(a, b)) or bool(hint_topics)
             if potential_news:
                 self.escalation_stats["considered"] += 1
-            if force_llm or self._want_llm_conversation(a, b, day_idx, potential_news, first_meeting=(rel == "new")):
+            if force_llm:
+                charged = True
+                if self.agent_count > 12 and self.llm_adaptive:
+                    # Decisions don't reserve conversation capacity. Charge the
+                    # conversation itself and keep the same bounded waiting room.
+                    load, slots = self._llm_load()
+                    charged = load <= slots and self._take_budget()
+                    if not charged:
+                        key = "template_busy" if load > slots else "template_budget"
+                        self.budget_stats[key] = self.budget_stats.get(key, 0) + 1
+                if charged:
+                    if potential_news:
+                        self.escalation_stats["escalated"] += 1
+                    queued = self._enqueue_conversation(a, b, conv, day_idx, chosen_topic=chosen_topic)
+            elif self._want_llm_conversation(a, b, day_idx, potential_news, first_meeting=(rel == "new")):
                 if potential_news:
                     self.escalation_stats["escalated"] += 1
                 queued = self._enqueue_conversation(a, b, conv, day_idx, chosen_topic=chosen_topic)
@@ -1568,7 +1587,7 @@ class TinyvilleSimulation:
         # Hold at most a couple of pairs for generated dialogue, leaving the
         # rest of the town free to walk and talk.
         active = sum(1 for c in self.conversations.values() if c.realtime and c.llm_state == "queued")
-        if active >= (2 if self.agent_count <= 12 else 3):
+        if active >= (2 if self.agent_count <= 12 else 4):
             return False
         if a.llm_conv_days.get(day_idx, 0) >= self.llm_conv_per_agent_day:
             return False
@@ -1617,7 +1636,14 @@ class TinyvilleSimulation:
         # so the reply lands well inside the real-time timeout.
         load, slots = self._llm_load()
         interviewing = getattr(self.llm, "_interviews_active", 0) > 0
-        if load >= slots or interviewing:
+        # A larger town has more simultaneous encounters. Allow one conversation
+        # to wait for the next free slot, provided there is still time to answer.
+        limit = slots
+        if self.agent_count > 12 and self.llm_adaptive:
+            latency = self._llm_latency() or self.latency_default_s
+            if latency * 2 < self.conv_timeout_s * 0.8:
+                limit += 1
+        if load >= limit or interviewing:
             self.budget_stats["template_busy"] += 1
             return False
         if self.llm_adaptive:
@@ -2161,6 +2187,11 @@ class TinyvilleSimulation:
         ]
         if not pending or not self.llm.check_health():
             return
+        if self.agent_count > 12 and self._ticker_thread is not None and day_idx > 0:
+            # Spread midnight planning so it doesn't fill the queue at once.
+            load, slots = self._llm_load()
+            if load >= slots:
+                return
         # v0.4.1: enqueue at most one batch per tick so 25-agent mornings don't run
         # 25 uncached ONNX embeddings on a single tick.
         self._enqueue_intent_batch(pending[: self.intent_batch], day_idx)
@@ -2386,10 +2417,19 @@ class TinyvilleSimulation:
         # idle GPU starved this role. Run when a slot is free and spare budget remains.
         if self.llm_poignancy == "auto" and not (self._gpu_has_free_slot() and self._budget_available()):
             return
+        size = 6
+        if self.agent_count > 12 and self.llm_poignancy == "auto" and self.llm_adaptive:
+            size = 12
+            buffered = len(self._poignancy_buffer)
+            # Collect larger batches, and prefer idle periods unless the buffer fills.
+            if buffered < 12 and 8 * 60 <= self._mod() < 21 * 60:
+                return
+            if not self._gpu_idle() and buffered < 18:
+                return
         if not self.llm.check_health():
             return
-        batch = self._poignancy_buffer[:6]
-        del self._poignancy_buffer[:6]
+        batch = self._poignancy_buffer[:size]
+        del self._poignancy_buffer[:size]
         ids = [nid for _, nid, _ in batch]
         lines = [f"{nid}: {txt}" for _, nid, txt in batch]
         user = (
@@ -2451,7 +2491,11 @@ class TinyvilleSimulation:
             return
         if mod < 9 * 60 or mod > 21 * 60:
             return
-        if not (self._gpu_has_free_slot() and self._budget_available() and self.llm.check_health()):
+        final_check = day_idx == PARTY_DAY and mod >= 15 * 60
+        if not (self.llm.check_health() and (
+            (self._gpu_has_free_slot() and self._budget_available())
+            or (final_check and self.llm.queue_depth() < 2)
+        )):
             return
         allow_maybe = day_idx < PARTY_DAY or mod < 12 * 60
         phase = 0 if allow_maybe else 1
@@ -2495,6 +2539,7 @@ class TinyvilleSimulation:
             with self._lock:
                 if not res or not isinstance(res.get("decisions"), list):
                     self._note_role("rsvp", "fallbacks")
+                    retry_pending()
                     return
                 self._note_role("rsvp", "completed")
                 for item in res["decisions"]:
@@ -2521,12 +2566,24 @@ class TinyvilleSimulation:
                             kind="thought", sim_min=self.sim_min, importance=5,
                         )
 
+        def retry_pending() -> None:
+            for n in names:
+                ag = self.agents.get(n)
+                if ag is not None and ag.party_rsvp == "maybe" and (not allow_maybe or day_idx == PARTY_DAY):
+                    # Late failures retry in the final afternoon window.
+                    if final_check or not allow_maybe:
+                        ag.rsvp_requested_day = day_idx * 2 + phase - 1
+
         def on_drop(_reason: str) -> None:
             with self._lock:
                 self._note_role("rsvp", "fallbacks")
+                retry_pending()
 
+        previous = {ag.name: ag.rsvp_requested_day for ag in batch}
+        for ag in batch:
+            ag.rsvp_requested_day = day_idx * 2 + phase
         ok = self.llm.enqueue(
-            priority=3,
+            priority=1 if final_check else 3,
             job_key=f"rsvp:{day_idx}:{phase}:{names[0]}",
             job_type="rsvp",
             system_prompt=SYSTEM_PREFIX,
@@ -2539,11 +2596,11 @@ class TinyvilleSimulation:
             on_drop=on_drop,
         )
         if ok:
-            for ag in batch:
-                ag.rsvp_requested_day = day_idx * 2 + phase
             if self.llm_adaptive:
                 self._take_budget(0.5)
         else:
+            for ag in batch:
+                ag.rsvp_requested_day = previous[ag.name]
             self._note_role("rsvp", "fallbacks")
 
     def _maybe_midday_reflection(self, day_idx: int, mod: int) -> None:

@@ -229,7 +229,7 @@ class TestV03AdaptiveBudget(unittest.TestCase):
         for t in r["line_s"]:
             self.assertTrue(2.0 <= t <= 3.0, t)
         self.assertGreater(r["target"], 0)
-        self.assertAlmostEqual(r["target"] / r["capacity"], 0.45, delta=0.01)
+        self.assertAlmostEqual(r["target"] / r["capacity"], 0.80 if n > 12 else 0.45, delta=0.01)
         self.assertLessEqual(r["avg_wait"], r["timeout_s"])
         self.assertEqual(r["mismatches"], 0)
 
@@ -324,7 +324,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.4.1")
+            self.assertEqual(h["version"], "0.4.2")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_budget"):
                 self.assertIn(key, h)
@@ -802,7 +802,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-                self.assertEqual(h["version"], "0.4.1")
+                self.assertEqual(h["version"], "0.4.2")
                 self.assertIn("roles", h["llm"])
                 for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
                     self.assertIn(role, h["llm"]["roles"])
@@ -970,6 +970,45 @@ class TestV04FaithfulRoles(unittest.TestCase):
         sim._maybe_midday_reflection(day_idx=0, mod=12 * 60)
         self.assertEqual(len(sim.__dict__.get("_midday_reflection_jobs", [])), 1)
         sim._ticker_thread = None
+
+    def test_v042_large_town_has_bounded_conversation_queue(self):
+        llm = _SyncStubLLM(lambda *args: None)
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=25, llm_client=llm,
+                                  embedder=LocalEmbedder("/nonexistent-fallback"), seed=42)
+        a, b = sim.agents[sim.agent_order[0]], sim.agents[sim.agent_order[1]]
+        sim._llm_latency = lambda: 3.0
+        load = [2]
+        sim._llm_load = lambda: (load[0], 2)
+        sim._has_nearby_priority = lambda *args: False
+        self.assertTrue(sim._want_llm_conversation(a, b, 0, False))
+        load[0] = 3
+        self.assertFalse(sim._want_llm_conversation(a, b, 0, False))
+        load[0] = 2
+        sim._llm_latency = lambda: 8.0
+        self.assertFalse(sim._want_llm_conversation(a, b, 0, False))
+
+    def test_v042_rsvp_retries_after_failed_day_two_decision(self):
+        attempts = []
+
+        def handler(jtype, prompt, schema, grammar):
+            if jtype != "rsvp":
+                return None
+            attempts.append(prompt)
+            if len(attempts) == 1:
+                return None
+            return {"decisions": [{"agent": "Maria Lopez", "reason": "busy studying", "rsvp": "decline"}]}
+
+        llm = _SyncStubLLM(handler)
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=25, llm_client=llm,
+                                  embedder=LocalEmbedder("/nonexistent-fallback"), seed=42)
+        maria = sim.agents["Maria Lopez"]
+        maria.knows_party = True
+        maria.party_rsvp = "maybe"
+        sim._maybe_resolve_rsvps(1, 13 * 60)
+        self.assertEqual(maria.party_rsvp, "maybe")
+        sim._maybe_resolve_rsvps(1, 14 * 60)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(maria.party_rsvp, "decline")
 
     def test_v041_template_chat_queues_poignancy(self):
         def handler(jtype, prompt, schema, grammar):

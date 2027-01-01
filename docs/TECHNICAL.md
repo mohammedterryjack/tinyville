@@ -4,7 +4,7 @@
 
 ## Current LLM budget
 
-Capacity per sim-hour = parallel slots ÷ recent latency per conversation call × 60 ÷ simulation speed. The target is `LLM_BUDGET_FRACTION` (default 0.45) of that capacity. A token bucket admits conversations, pre-fetches and nightly reflections; daily-intent calls on the same GPU also consume budget. New LLM conversations start only when a slot is free; otherwise residents use template dialogue.
+Capacity per sim-hour = parallel slots ÷ recent latency per conversation call × 60 ÷ simulation speed. The target is `LLM_BUDGET_FRACTION` (default 0.80 for more than 12 residents, 0.45 otherwise) of that capacity. A token bucket admits conversations, pre-fetches and nightly reflections; daily-intent calls on the same GPU also consume budget. With 25 residents, one conversation may wait when both slots are busy, if the model is answering quickly enough; otherwise residents use template dialogue when there is no room.
 
 With the Jetson's v0.2 measurement of 2.2 s per call and 2 slots:
 
@@ -24,10 +24,10 @@ Queue rules: priority is interview > daily intent > news conversation > reflecti
 - **Embeddings:** `all-MiniLM-L6-v2` int8 ONNX (22 MB) on the CPU.
 
 ## Town size
-- **Default: 12 residents** (`DEFAULT_AGENTS=12`). The 12 are the story cast:
+- **Default: 25 residents** (`DEFAULT_AGENTS=25`). **Lighter story cast: 12 residents** (`DEFAULT_AGENTS=12`):
   - Valentine's party: Isabella Rodriguez, Maria Lopez, Klaus Mueller, Ayesha Khan, Hailey Johnson.
   - Sam's mayoral run: Sam Moore, Jennifer Moore, Tom Moreno, Latoya Williams, John Lin, Mei Lin, Eddy Lin.
-- **Full Smallville: 25 residents.** Use the "25" button in the UI, or start with `DEFAULT_AGENTS=25`.
+- Switch between the **25** and **12** buttons in the UI.
 - The paper gives no reason for choosing 25 agents. Its diffusion results are percentages: the party reached 13 of 25 (52%) and Sam's mayoral run reached 8 of 25 (32%).
 
 ## Information diffusion (2 sim-days, LLM off, average over 7 seeds)

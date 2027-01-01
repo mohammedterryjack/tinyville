@@ -48,3 +48,10 @@
 - **Stanford-adapted neutral prompts & dialogue-first grounding:** Prompts for `conversation`, `decide_to_talk`, `destination`, `daily_intent`, and `poignancy` follow Stanford's `generative_agents` prompt templates adapted to compact English-only JSON. Conversation schema puts `turns` and `summary` first and `mentions_party`/`mentions_mayor`/`rsvp` last, and news flags only count when grounded in the spoken lines (eliminating 100% false-positive spread). Added batched neutral `rsvp` resolution (`_maybe_resolve_rsvps`) weighing each resident's 5pm schedule, commitments, lifestyle, and relationship with Isabella (verified on real Qwen3-1.7B: 30% attend / 70% decline, 0/6 false news mentions in neutral pairs).
 - **Unstarved roles & weighted budget:** Destinations now run hourly instead of every 3 hours; template/dropped chat memories queue for batched `poignancy` with a relaxed free-slot gate; budget burst raised to 4.0 and lightweight roles (`decide_to_talk` 0.35, `poignancy`/`reflection`/`rsvp` 0.5) are weighted by GPU cost, cutting 12-agent conversation fallback from ~26–41% to ~8.9%.
 - **25-agent default:** Restored Full Smallville (`DEFAULT_AGENTS=25`) as the default while keeping the 12-resident story cast as a lighter option.
+
+**v0.4.1 to v0.4.2 (fewer fallbacks with 25 residents)**
+- Live Jetson v0.4.1 had low tick times and a bounded queue, but most conversations used fallback lines because both model slots were busy or the budget was exhausted.
+- Larger towns now target 80% of measured LLM capacity and allow one conversation to wait for a free slot when recent latency is low enough. The 12-resident town keeps its 45% budget.
+- Larger towns batch more poignancy checks, avoid separate talk decisions while conversations are waiting, and spread midnight planning requests.
+- Memory retrieval is vectorized. Failed day-2 RSVP decisions are retried by asking the model again; no attendance is assigned by code.
+- The web server responds immediately at startup, while the simulation waits up to 120 seconds for the local model.

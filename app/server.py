@@ -6,6 +6,8 @@ import mimetypes
 import os
 import signal
 import sys
+import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -68,7 +70,7 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
                 **conv_metrics,
                 "status": "ok",
                 "app": "tinyville",
-                "version": "0.4.1",
+                "version": "0.4.2",
                 "sim_min": self.sim.sim_min,
                 "day": self.sim._day() + 1,
                 "speed": self.sim.speed,
@@ -165,6 +167,22 @@ def run_server() -> None:
     port = int(os.environ.get("PORT", "8093"))
     host = os.environ.get("HOST", "0.0.0.0")
     sim = TinyvilleSimulation(DATA_DIR)
+    if sim.llm.enabled:
+        # Keep the web server available, but don't spend the opening morning on
+        # fallback chats while the model is still loading. Start anyway after 120 s.
+        sim._waiting_for_model = True
+
+        def wait_for_model() -> None:
+            deadline = time.monotonic() + 120.0
+            try:
+                while not sim._stop and time.monotonic() < deadline:
+                    if sim.llm.check_health():
+                        break
+                    time.sleep(1.0)
+            finally:
+                sim._waiting_for_model = False
+
+        threading.Thread(target=wait_for_model, name="model-startup", daemon=True).start()
     sim.start_background_ticker()
     TinyvilleHandler.sim = sim
 

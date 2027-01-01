@@ -185,15 +185,11 @@ class MemoryStream:
         if not self.nodes:
             return []
         q_emb = self.embedder.embed(query)
-        n = len(self.nodes)
-        rec = np.empty(n, dtype=np.float32)
-        imp = np.empty(n, dtype=np.float32)
-        rel = np.empty(n, dtype=np.float32)
-        for i, node in enumerate(self.nodes):
-            hours = max(0.0, (sim_min - node.last_accessed_min) / 60.0)
-            rec[i] = self.recency_decay ** hours
-            imp[i] = float(node.importance)
-            rel[i] = float(np.dot(q_emb, node.embedding))
+        nodes = self.nodes
+        hours = np.maximum(0.0, (sim_min - np.fromiter((node.last_accessed_min for node in nodes), dtype=np.float64, count=len(nodes))) / 60.0)
+        rec = np.power(self.recency_decay, hours).astype(np.float32)
+        imp = np.fromiter((node.importance for node in nodes), dtype=np.float32, count=len(nodes))
+        rel = (np.stack([node.embedding for node in nodes]) @ q_emb).astype(np.float32)
 
         def _norm(arr: np.ndarray) -> np.ndarray:
             lo, hi = float(arr.min()), float(arr.max())

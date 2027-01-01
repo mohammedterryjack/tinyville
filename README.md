@@ -8,8 +8,8 @@
 
 A small pixel-art town where villagers follow their daily routines, chat, remember things and pass on news. Isabella is inviting people to her Valentine's party, and Sam is running for mayor. No cloud APIs are needed.
 
-- **12 villagers** by default: the two story groups.
-- **Full Smallville:** switch to all 25 residents with the **25** button.
+- **25 villagers** by default: Full Smallville.
+- **Lighter story cast:** switch to the two story groups with the **12** button.
 - Click a resident to see their plans and memories, ask them a question or whisper a rumor.
 
 ## Screenshots
@@ -43,7 +43,7 @@ The GPU writes the personal touches. The CPU keeps the town moving.
 | Fallback small talk | CPU embeddings | MiniLM line bank when the GPU is busy or over budget (never spreads news) |
 | Movement & spatial lookup | CPU code | Cached A* pathfinding, tile picking within arenas, and static emojis |
 
-The LLM aims to use about **45% of its measured capacity**. News comes first, then first meetings and close friends, then other small talk. If the model is busy or takes more than 15 seconds, residents use prepared lines instead. Each generated line stays on screen for 2.5 seconds, and the town itself never pauses.
+The LLM aims to use about **80% of its measured capacity with 25 residents**, or **45% with 12**. News comes first, then first meetings and close friends, then other small talk. If the model is busy or takes more than 15 seconds, residents use prepared lines instead. Each generated line stays on screen for 2.5 seconds, and the town itself never pauses.
 
 Compared with the original Stanford version, Tinyville's schedules are more predictable, and fallback small talk repeats more often. See the [technical details](docs/TECHNICAL.md) for a task-by-task comparison.
 
@@ -168,7 +168,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 | `DEFAULT_AGENTS` | `25` | Starting population; `25` for Full Smallville |
 | `DEFAULT_SPEED` | `2` | Simulated minutes per real second |
 | `PORT` | `8093` | Web server port |
-| `LLM_BUDGET_FRACTION` | `0.45` | Target share of measured LLM capacity (0.05–0.9) |
+| `LLM_BUDGET_FRACTION` | `0.80` / `0.45` | Target share of measured LLM capacity (0.05–0.9); default 0.80 for more than 12 residents, 0.45 for 12 or fewer |
 | `LLM_CONVERSATIONS` | `1` | Set to `0` to turn off LLM-written conversations |
 | `LLM_REFLECTIONS` | `auto` | `auto`: when the GPU has spare time; `1`: always; `0`: never |
 | `LLM_DISABLED` | `0` | Set to `1` to run without the LLM |
@@ -214,6 +214,7 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 
 | Version | Highlights |
 | --- | --- |
+| 0.4.2 | Fewer conversation fallbacks with 25 residents: larger budget, one bounded waiting conversation, larger poignancy batches, RSVP retries, and waiting for the model at startup |
 | 0.4.1 | Off-tick midday reflections (3× lower max tick), Oakwood JSON repair, Stanford-adapted neutral prompts with dialogue-grounded flags & batched RSVP resolution, hourly destinations, poignancy gating, weighted budget, and 25-agent default (12 kept as light option) |
 | 0.4 | Faithful LLM roles: memory-grounded chats written to memory, emergent diffusion & RSVP attendance, GBNF decide-to-talk, constrained destination & plan batches, qualitative relationship notes, and unbiased salience |
 | 0.3.1 | Background nightly reflections for smoother nights; cleaner dialogue; removed the spare CPU LLM |
