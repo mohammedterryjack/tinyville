@@ -14,6 +14,7 @@ import random
 import re
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ from .llm import (
     daily_plan_batch_schema,
     decide_to_talk_grammar,
     destination_batch_schema,
+    utterance_schema,
     poignancy_batch_schema,
     rsvp_batch_schema,
 )
@@ -321,6 +323,55 @@ DEFAULT_SCHEDULE = _sched(
 )
 
 
+# v0.5.1: text quality checks. Model text saved to memories or spoken aloud must be
+# English and a complete phrase; otherwise the output counts as invalid and is retried.
+_ALLOWED_NON_ASCII = set("‘’“”–—…")
+_DANGLING = {
+    "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for", "with", "by",
+    "from", "as", "that", "which", "is", "are", "was", "were", "my", "your", "his", "her",
+    "their", "our", "its", "this", "these", "those", "about", "into", "than", "if", "because",
+}
+_SHORT_OK = {"hi", "hello", "hey", "yes", "no", "ok", "okay", "sure", "thanks", "bye", "goodbye",
+             "yeah", "yep", "nope", "maybe", "right", "exactly", "indeed", "welcome", "morning"}
+
+
+def is_english(text: str) -> bool:
+    return all(ord(c) < 128 or c in _ALLOWED_NON_ASCII for c in text)
+
+
+def clean_model_text(text: Any) -> str:
+    t = str(text or "").strip()
+    t = t.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    return re.sub(r"s+", " ", t).strip()
+
+
+def is_fragment(text: str, min_words: int = 2) -> bool:
+    """True if text looks cut off or is not a usable phrase."""
+    t = text.strip()
+    if not t or not any(c.isalnum() for c in t):
+        return True
+    if t.count('"') % 2 or t.count("(") != t.count(")"):
+        return True
+    if t[-1] in ",;:-/&(":
+        return True
+    words = re.findall(r"[A-Za-z']+", t)
+    if not words:
+        return True
+    if words[-1].lower() in _DANGLING and t[-1] not in ".!?":
+        return True
+    if len(words) < min_words and not (len(words) == 1 and words[0].lower() in _SHORT_OK):
+        return True
+    # Leaked JSON or script punctuation from a broken generation.
+    if re.search(r"[\[\]{}]|','|\"\s*:", t):
+        return True
+    return False
+
+
+def good_text(text: Any, min_words: int = 2) -> bool:
+    t = clean_model_text(text)
+    return is_english(t) and not is_fragment(t, min_words)
+
+
 def _hm(s: str) -> int:
     h, m = s.split(":")
     return int(h) * 60 + int(m)
@@ -374,6 +425,11 @@ class ActiveConversation:
     llm_kind: str = ""  # "news" | "smalltalk": which prompt the LLM job used
     prefetched: bool = False
     llm_started: bool = False  # the LLM job for this conversation has begun running
+    # v0.5.1 iterative dialogue (Stanford agent_chat_v2 / iterative_convo).
+    llm_turns: List[Dict[str, str]] = field(default_factory=list)
+    llm_first: str = ""
+    llm_meta: Dict[str, Any] = field(default_factory=dict)
+    llm_chosen_topic: str = ""
 
     def current_turn(self, sim_min: int) -> Optional[Dict[str, str]]:
         if not self.turns:
@@ -706,6 +762,9 @@ class TinyvilleSimulation:
 
         self._stop = False
         self._ticker_thread: Optional[threading.Thread] = None
+        self.tick_errors = 0
+        self.ticker_errors = 0
+        self.last_tick_error = ""
         self.reset(self.agent_count)
 
     # ------------------------------------------------------------------ waiting and clock
@@ -1001,38 +1060,48 @@ class TinyvilleSimulation:
         self._expire_prefetches(now)
 
     def _ticker_loop(self) -> None:
+        """Background clock. An exception is logged and counted, never allowed to stop the town."""
         last = time.monotonic()
         while not self._stop:
             time.sleep(0.25)
             now = time.monotonic()
             dt = min(1.0, now - last)
             last = now
-            with self._lock:
-                t0 = time.perf_counter()
-                # Finished dialogue is removed whether the simulation is paused or running.
-                if self.conversations or self.prefetches:
-                    self._update_realtime_paused()
-                if not (self.paused or self.speed <= 0 or self.__dict__.get("_waiting_for_model", False)):
-                    if self.llm.enabled and self.sim_min > 0:
-                        self._pump_llm()
-                    factor = self._clock_speed_factor()
-                    if factor <= 0:
-                        self._sim_accum = 0.0
-                    else:
-                        self._sim_accum += dt * self.speed * factor
-                        steps = int(self._sim_accum)
-                        if steps > 0:
-                            self._sim_accum -= steps
-                            for _ in range(min(steps, 12)):
-                                if self.llm.enabled and self._clock_speed_factor() <= 0:
-                                    self._sim_accum = 0.0
-                                    break
-                                self.step_one_minute()
-                elapsed = time.perf_counter() - t0
-                self._loop_max_s = max(getattr(self, "_loop_max_s", 0.0), elapsed)
-                self._speed_samples.append((time.monotonic(), self.sim_min))
-                while len(self._speed_samples) > 2 and self._speed_samples[-1][0] - self._speed_samples[1][0] >= 60.0:
-                    self._speed_samples.pop(0)
+            try:
+                self._ticker_step(dt)
+            except Exception as exc:
+                self.ticker_errors += 1
+                self.last_tick_error = f"ticker loop: {type(exc).__name__}: {exc}"[:300]
+                print(f"Tinyville ticker error at sim_min {self.sim_min}; continuing:", flush=True)
+                traceback.print_exc()
+
+    def _ticker_step(self, dt: float) -> None:
+        with self._lock:
+            t0 = time.perf_counter()
+            # Finished dialogue is removed whether the simulation is paused or running.
+            if self.conversations or self.prefetches:
+                self._update_realtime_paused()
+            if not (self.paused or self.speed <= 0 or self.__dict__.get("_waiting_for_model", False)):
+                if self.llm.enabled and self.sim_min > 0:
+                    self._pump_llm()
+                factor = self._clock_speed_factor()
+                if factor <= 0:
+                    self._sim_accum = 0.0
+                else:
+                    self._sim_accum += dt * self.speed * factor
+                    steps = int(self._sim_accum)
+                    if steps > 0:
+                        self._sim_accum -= steps
+                        for _ in range(min(steps, 12)):
+                            if self.llm.enabled and self._clock_speed_factor() <= 0:
+                                self._sim_accum = 0.0
+                                break
+                            self.step_one_minute()
+            elapsed = time.perf_counter() - t0
+            self._loop_max_s = max(getattr(self, "_loop_max_s", 0.0), elapsed)
+            self._speed_samples.append((time.monotonic(), self.sim_min))
+            while len(self._speed_samples) > 2 and self._speed_samples[-1][0] - self._speed_samples[1][0] >= 60.0:
+                self._speed_samples.pop(0)
 
     def _update_realtime_paused(self) -> None:
         now = time.monotonic()
@@ -1242,6 +1311,78 @@ class TinyvilleSimulation:
         ag.current_activity = blk.activity
         ag.current_emoji = blk.emoji
 
+    def _step_agent_movement(self, ag: Agent, day_idx: int, mod: int) -> None:
+        if ag.wait_jobs:
+            return
+        if ag.plan_day != day_idx:
+            ag.dest_waiting = None
+            ag.daily_plan = ag.build_schedule(day_idx, self.maze, self.rng, self.schedule_jitter_min)
+            ag.plan_day = day_idx
+            ag.block_idx = -1
+            ag.block = None
+
+        if ag.chat_partner is not None:
+            return
+
+        self._apply_block(ag, day_idx, mod)
+
+        # Resume walking if the route was interrupted (e.g. a chat stopped them mid-way)
+        if ag.dest_waiting is not None:
+            return
+        if (
+            ag.block is not None
+            and not ag.path and ag.target_tile and ag.tile != ag.target_tile
+            and self._sector_of(ag.tile) != ag.block.sector
+            and self.sim_min - ag.last_repath_min >= 2
+        ):
+            ag.path = self.maze.find_path(ag.tile, ag.target_tile)
+            if ag.path and ag.path[0] == ag.tile:
+                ag.path.pop(0)
+            ag.arrived = not ag.path
+            ag.last_repath_min = self.sim_min
+            self._refresh_label(ag)
+
+        if not ag.path and not ag.arrived and ag.target_tile and self.sim_min - ag.last_repath_min >= 10:
+            ag.path = self.maze.find_path(ag.tile, ag.target_tile)
+            if ag.path and ag.path[0] == ag.tile:
+                ag.path.pop(0)
+            ag.last_repath_min = self.sim_min
+
+        moved = False
+        for _ in range(3):
+            if not ag.path:
+                break
+            nx, ny = ag.path.pop(0)
+            dx, dy = nx - ag.tile[0], ny - ag.tile[1]
+            if abs(dx) >= abs(dy):
+                ag.facing = "right" if dx > 0 else "left"
+            else:
+                ag.facing = "down" if dy > 0 else "up"
+            ag.tile = (nx, ny)
+            moved = True
+        if moved:
+            if not ag.path:
+                ag.arrived = True
+            self._refresh_label(ag)
+        elif not ag.arrived and not ag.path:
+            ag.arrived = True
+            self._refresh_label(ag)
+
+    def _note_tick_error(self, exc: BaseException, where: str) -> None:
+        self.tick_errors += 1
+        self.last_tick_error = f"{where}: {type(exc).__name__}: {exc}"[:300]
+        print(f"Tinyville tick error at sim_min {self.sim_min} ({where}); skipping and continuing:", flush=True)
+        traceback.print_exc()
+
+    def ticker_metrics(self) -> Dict[str, Any]:
+        thread = self._ticker_thread
+        return {
+            "tick_errors": self.tick_errors,
+            "ticker_errors": self.ticker_errors,
+            "last_error": self.last_tick_error,
+            "ticker_alive": bool(thread is not None and thread.is_alive()),
+        }
+
     # ------------------------------------------------------------------ main tick
     def step_one_minute(self) -> None:
         with self._lock:
@@ -1255,61 +1396,10 @@ class TinyvilleSimulation:
 
             # 2. Plans, movement
             for name in self.agent_order:
-                ag = self.agents[name]
-                if ag.wait_jobs:
-                    continue
-                if ag.plan_day != day_idx:
-                    ag.dest_waiting = None
-                    ag.daily_plan = ag.build_schedule(day_idx, self.maze, self.rng, self.schedule_jitter_min)
-                    ag.plan_day = day_idx
-                    ag.block_idx = -1
-                    ag.block = None
-
-                if ag.chat_partner is not None:
-                    continue
-
-                self._apply_block(ag, day_idx, mod)
-
-                # Resume walking if the route was interrupted (e.g. a chat stopped them mid-way)
-                if ag.dest_waiting is not None:
-                    continue
-                if (
-                    not ag.path and ag.target_tile and ag.tile != ag.target_tile
-                    and self._sector_of(ag.tile) != ag.block.sector
-                    and self.sim_min - ag.last_repath_min >= 2
-                ):
-                    ag.path = self.maze.find_path(ag.tile, ag.target_tile)
-                    if ag.path and ag.path[0] == ag.tile:
-                        ag.path.pop(0)
-                    ag.arrived = not ag.path
-                    ag.last_repath_min = self.sim_min
-                    self._refresh_label(ag)
-
-                if not ag.path and not ag.arrived and ag.target_tile and self.sim_min - ag.last_repath_min >= 10:
-                    ag.path = self.maze.find_path(ag.tile, ag.target_tile)
-                    if ag.path and ag.path[0] == ag.tile:
-                        ag.path.pop(0)
-                    ag.last_repath_min = self.sim_min
-
-                moved = False
-                for _ in range(3):
-                    if not ag.path:
-                        break
-                    nx, ny = ag.path.pop(0)
-                    dx, dy = nx - ag.tile[0], ny - ag.tile[1]
-                    if abs(dx) >= abs(dy):
-                        ag.facing = "right" if dx > 0 else "left"
-                    else:
-                        ag.facing = "down" if dy > 0 else "up"
-                    ag.tile = (nx, ny)
-                    moved = True
-                if moved:
-                    if not ag.path:
-                        ag.arrived = True
-                    self._refresh_label(ag)
-                elif not ag.arrived and not ag.path:
-                    ag.arrived = True
-                    self._refresh_label(ag)
+                try:
+                    self._step_agent_movement(self.agents[name], day_idx, mod)
+                except Exception as exc:
+                    self._note_tick_error(exc, f"movement of {name}")
 
             # 3. Daily LLM plans/intents, batched destination choice, and RSVP resolution
             if self.llm.enabled:
@@ -1897,15 +1987,9 @@ class TinyvilleSimulation:
         if replan_sector and replan_sector != "stay" and replan_sector in self._valid_replan_sectors():
             second.replan_after_chat(replan_sector, summary, self._mod(), self.maze)
 
-    def _enqueue_conversation(
-        self,
-        a: Agent,
-        b: Agent,
-        conv: ActiveConversation,
-        day_idx: int,
-        count: bool = True,
-        chosen_topic: str = "",
-    ) -> bool:
+    CONV_MAX_TURNS = 4  # Stanford agent_chat_v2 allows up to 8 utterances; 4 keeps Jetson compute bounded.
+
+    def _conversation_order(self, a: Agent, b: Agent, conv: ActiveConversation) -> Tuple[Agent, Agent]:
         if conv.kind == "news":
             if a.knows_party and not b.knows_party:
                 first = a
@@ -1920,40 +2004,175 @@ class TinyvilleSimulation:
         else:
             first = a
         second = b if first is a else a
-        conv.llm_kind = conv.kind
-        self._note_role("conversation", "attempted")
-        user = self._conversation_prompt(first, second, conv.kind, conv.topics, day_idx, conv.sector, chosen_topic=chosen_topic)
-        schema = conversation_schema(self._valid_replan_sectors())
+        return first, second
+
+    def _utterance_prompt(
+        self, speaker: Agent, listener: Agent, conv: ActiveConversation, chat: List[Dict[str, str]], final: bool,
+    ) -> str:
+        """One utterance, conditioned on the conversation so far.
+
+        Adapted from Stanford's iterative_convo_v1 (agent_chat_v2): the speaker's
+        description, memories about the listener, location, context, and the chat so far.
+        """
+        place = conv.sector or "Smallville"
+        s_act = speaker.block.activity if speaker.block else speaker.current_activity
+        l_act = listener.block.activity if listener.block else listener.current_activity
+        mems = speaker.memory.retrieve(f"{listener.name} {place} {s_act}", self.sim_min, top_k=3)
+        mem_txt = "; ".join(m.description[:110] for m in mems) or "nothing special"
+        rel_note = self.relationships.get_note(speaker.name, listener.name)
+        note_txt = f" Relationship note: {rel_note}." if rel_note else ""
+        last = speaker.pair_last_chat.get(listener.name)
+        dt = self.current_datetime()
+        if chat:
+            chat_txt = "\\n".join(
+                f"{self.agents[t['speaker']].first_name if t['speaker'] in self.agents else t['speaker']}: {t['text']}"
+                for t in chat
+            )
+        else:
+            chat_txt = "[The conversation has not started yet -- start it!]"
+        prev_txt = ""
+        if last is not None and not chat:
+            prev_txt = f" {speaker.first_name} and {listener.first_name} talked earlier ({self.sim_min - last} min ago)."
+        lines = [
+            f"Here is a brief description of {speaker.name}.",
+            self._short_bio(speaker),
+            f"Here is the memory that is in {speaker.first_name}'s head:",
+            mem_txt,
+            f"Current location: {place}. It is {dt.strftime('%A %b %d, %H:%M')}.{note_txt}{prev_txt}",
+            f"{speaker.name} is {s_act}. {listener.name} ({listener.role}) is {l_act}.",
+            f"{speaker.first_name} and {listener.first_name} are chatting. Here is their conversation so far:",
+            chat_txt,
+            f"Task: what should {speaker.first_name} say to {listener.first_name} next? "
+            + (f"Respond directly to what {listener.first_name} just said. " if chat else f"Greet {listener.first_name} or start a topic. ")
+            + "Say one natural spoken sentence in English, first person, without a name label.",
+        ]
+        if final:
+            lines.append(
+                "Also fill: summary (one complete English sentence about what they talked about), "
+                "replan_sector ('stay' unless the listener changes plans), rel_delta (warmer/neutral/cooler), "
+                "rel_note (short English phrase), poignancy (1=mundane small talk, 5=notable chat, 8-10=major news or conflict), "
+                "mentions_party (true only if the conversation mentions Isabella's party), "
+                "mentions_mayor (true only if it mentions the mayor or election), "
+                "rsvp ('none' unless the conversation discusses attending Isabella's party; the invited person may attend, decline, or maybe)."
+            )
+        lines.append('Return JSON: {"utterance": "...", "end": true/false}' + (" plus those fields." if final else "."))
+        return "\\n".join(lines)
+
+    @staticmethod
+    def _clean_utterance(text: Any, speaker: Agent, listener: Agent) -> str:
+        line = clean_model_text(text).strip('"').strip()
+        names = [speaker.name, speaker.first_name, listener.name, listener.first_name]
+        m = re.match(r"^(" + "|".join(re.escape(x) for x in names) + r")\s*:\s*", line)
+        if m:
+            line = line[m.end():].strip().strip('"').strip()
+        line = re.sub(r"""['"]?\s*[\]\}]+\.?\s*$""", "", line).strip()
+        if len(line) >= 2 and line[0] == line[-1] and line[0] in ('"', "'"):
+            line = line[1:-1].strip()
+        return line[:160]
+
+    def _utterance_ok(self, res: Any, speaker: Agent, listener: Agent, final: bool) -> bool:
+        if not isinstance(res, dict):
+            return False
+        line = self._clean_utterance(res.get("utterance"), speaker, listener)
+        if not good_text(line, min_words=1):
+            return False
+        if final:
+            if not good_text(res.get("summary"), min_words=3):
+                return False
+            note = clean_model_text(res.get("rel_note"))
+            if note and (not is_english(note) or is_fragment(note, min_words=1)):
+                return False
+        return True
+
+    def _legacy_turns_ok(self, res: Any, first: Agent, second: Agent) -> bool:
+        turns = self._parse_turns(res, first, second)
+        if len(turns) < 2 or not all(good_text(t["text"], min_words=1) for t in turns):
+            return False
+        return good_text(res.get("summary"), min_words=3)
+
+    def _enqueue_utterance(self, conv: ActiveConversation, a: Agent, b: Agent) -> bool:
+        first = self.agents[conv.llm_first]
+        second = b if first is a else a
+        chat = conv.llm_turns
+        speaker = first if len(chat) % 2 == 0 else second
+        listener = second if speaker is first else first
+        # Metadata is requested once the reply exists, so the closing turn carries the summary.
+        final = len(chat) >= 1
+        schema = utterance_schema(final, self._valid_replan_sectors())
+        user = self._utterance_prompt(speaker, listener, conv, chat, final)
 
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             with self._lock:
                 live = self.conversations.get(conv.conv_id)
                 if live is not conv or conv.llm_state != "queued":
                     return
-                now = time.monotonic()
-                turns = self._parse_turns(res, first, second)
-                if len(turns) >= 2 and isinstance(res, dict):
-                    self._apply_llm_conversation_effects(conv, first, second, turns, res, self._day())
-                    self._show_llm_turns(conv, turns, now, now - conv.requested_at)
-                else:
+                if isinstance(res, dict) and isinstance(res.get("turns"), list):
+                    # Whole-conversation result (legacy callers and tests).
+                    self._complete_conversation(conv, first, second, self._parse_turns(res, first, second), res)
+                    return
+                if not isinstance(res, dict):
+                    # Stanford create_conversation fail-safe after repeated invalid outputs.
                     self._fallback_conversation(conv, "failure")
+                    return
+                line = self._clean_utterance(res.get("utterance"), speaker, listener)
+                chat.append({"speaker": speaker.name, "text": line})
+                if final:
+                    conv.llm_meta = dict(res)
+                ended = bool(res.get("end"))
+                if len(chat) >= 2 and (ended or len(chat) >= self.CONV_MAX_TURNS):
+                    self._complete_conversation(conv, first, second, list(chat), conv.llm_meta or dict(res))
+                    return
+                if not self._enqueue_utterance(conv, a, b):
+                    self._fallback_conversation(conv, "failure")
+
+        return self._llm_enqueue(
+            agents=[a, b],
+            priority=1,
+            job_key=f"conv:{conv.conv_id}:{len(chat)}",
+            job_type="conversation",
+            system_prompt=SYSTEM_PREFIX,
+            user_prompt=user,
+            schema_name="utterance",
+            schema=schema,
+            max_tokens=200 if final else 60,
+            callback=on_done,
+            validator=(lambda r: (isinstance(r, dict) and isinstance(r.get("turns"), list) and self._legacy_turns_ok(r, first, second))
+                       or self._utterance_ok(r, speaker, listener, final)),
+        )
+
+    def _complete_conversation(
+        self, conv: ActiveConversation, first: Agent, second: Agent,
+        turns: List[Dict[str, str]], res: Dict[str, Any],
+    ) -> None:
+        now = time.monotonic()
+        if len(turns) >= 2 and isinstance(res, dict):
+            self._apply_llm_conversation_effects(conv, first, second, turns, res, self._day())
+            self._show_llm_turns(conv, turns, now, now - conv.requested_at)
+        else:
+            self._fallback_conversation(conv, "failure")
+
+    def _enqueue_conversation(
+        self,
+        a: Agent,
+        b: Agent,
+        conv: ActiveConversation,
+        day_idx: int,
+        count: bool = True,
+        chosen_topic: str = "",
+    ) -> bool:
+        first, second = self._conversation_order(a, b, conv)
+        conv.llm_kind = conv.kind
+        conv.llm_first = first.name
+        conv.llm_turns = []
+        conv.llm_meta = {}
+        self._note_role("conversation", "attempted")
 
         conv.realtime = True
         conv.requested_at = time.monotonic()
         conv.line_s = self.conv_line_s
         conv.llm_state = "queued"
 
-        ok = self._llm_enqueue(agents=[a, b],
-            priority=1,
-            job_key=f"conv:{conv.conv_id}",
-            job_type="conversation",
-            system_prompt=SYSTEM_PREFIX,
-            user_prompt=user,
-            schema_name="conversation",
-            schema=schema,
-            max_tokens=240,
-            callback=on_done,
-        )
+        ok = self._enqueue_utterance(conv, a, b)
         if not ok:
             return False
         if count:

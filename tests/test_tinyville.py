@@ -558,7 +558,7 @@ class _SyncStubLLM(LocalLLMClient):
     def check_health(self, force=False):
         return True
 
-    def enqueue(self, priority, job_key, job_type, system_prompt, user_prompt, schema_name, schema, max_tokens, callback, stale=None, on_drop=None, grammar=None):
+    def enqueue(self, priority, job_key, job_type, system_prompt, user_prompt, schema_name, schema, max_tokens, callback, stale=None, on_drop=None, grammar=None, validator=None):
         self.seen.append({
             "priority": priority,
             "job_type": job_type,

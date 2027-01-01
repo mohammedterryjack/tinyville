@@ -125,6 +125,23 @@ def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
     }
 
 
+def utterance_schema(final: bool, valid_sectors: Sequence[str]) -> Dict[str, Any]:
+    """One iterative conversation turn (Stanford iterative_convo). The closing turn
+    also carries the conversation summary and social effects."""
+    props: Dict[str, Any] = {
+        "utterance": {"type": "string", "maxLength": 140},
+        "end": {"type": "boolean"},
+    }
+    required = ["utterance", "end"]
+    if final:
+        base = conversation_schema(valid_sectors)
+        for key in ("summary", "replan_sector", "rel_delta", "rel_note", "poignancy",
+                    "mentions_party", "mentions_mayor", "rsvp"):
+            props[key] = base["properties"][key]
+            required.append(key)
+    return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+
+
 def rsvp_batch_schema(agents: Sequence[str], allow_maybe: bool = True) -> Dict[str, Any]:
     """Dynamic strict JSON schema for batched neutral party RSVP decisions."""
     uniq = list(dict.fromkeys(agents))
@@ -329,7 +346,7 @@ def compact_json_grammar(schema: Dict[str, Any]) -> str:
     lines = ["root ::= " + root]
     lines.extend(f"{name} ::= {expr}" for name, expr in rules.items())
     if any("json-char" in expr for expr in rules.values()):
-        lines.append(r'''json-char ::= [^"\\\x00-\x1F] | "\\" ["\\/bfnrt]''')
+        lines.append(r'''json-char ::= [\x20-\x21\x23-\x5B\x5D-\x7E] | "\\" ["\\/bfnrt]''')
     return "\n".join(lines) + "\n"
 
 
@@ -543,7 +560,12 @@ def valid_role_result(job_type: str, res: Any, schema: Dict[str, Any]) -> bool:
         return False
     def nonempty(v):
         return isinstance(v, str) and bool(v.strip())
-    if job_type == "conversation":
+    if job_type == "conversation" and "utterance" in res:
+        if not nonempty(res["utterance"]) or not any(c.isalnum() for c in res["utterance"]):
+            return False
+        if "summary" in res and not nonempty(res["summary"]):
+            return False
+    elif job_type == "conversation":
         if not all(nonempty(t) and any(c.isalnum() for c in t) for t in res["turns"]) or not nonempty(res["summary"]):
             return False
     elif job_type == "reflection":
@@ -579,6 +601,8 @@ class _LLMJob:
     on_drop: Optional[Callable[[str], None]] = field(compare=False, default=None)
     enqueued_at: float = field(compare=False, default=0.0)
     grammar: Optional[str] = field(compare=False, default=None)
+    # Extra semantic check (English only, no fragments). A failure counts as invalid output.
+    validator: Optional[Callable[[Dict[str, Any]], bool]] = field(compare=False, default=None)
 
 
 class _Bucket:
@@ -771,6 +795,7 @@ class LocalLLMClient:
         stale: Optional[Callable[[], bool]] = None,
         on_drop: Optional[Callable[[str], None]] = None,
         grammar: Optional[str] = None,
+        validator: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> bool:
         """Queue every request. Load never rejects, evicts or replaces a job."""
         if not self.enabled or self._stop:
@@ -796,6 +821,7 @@ class LocalLLMClient:
                 on_drop=on_drop,
                 enqueued_at=time.monotonic(),
                 grammar=grammar,
+                validator=validator,
             )
             self._outstanding += 1
             heapq.heappush(self._pq, job)
@@ -946,6 +972,17 @@ class LocalLLMClient:
                 self.failed_calls += 1
         return parsed
 
+    @staticmethod
+    def _acceptable(job: _LLMJob, res: Any) -> bool:
+        if not valid_role_result(job.job_type, res, job.schema):
+            return False
+        if job.validator is not None:
+            try:
+                return bool(job.validator(res))
+            except Exception:
+                return False
+        return True
+
     def _generate_with_retries(self, job: _LLMJob) -> Optional[Dict[str, Any]]:
         limit = STANFORD_ATTEMPTS.get(job.job_type, 5)
         attempts = 0
@@ -978,14 +1015,14 @@ class LocalLLMClient:
                     self._cond.wait(timeout=1.0)
                 continue
             attempts += 1
-            if valid_role_result(job.job_type, res, job.schema):
+            if self._acceptable(job, res):
                 return res
             if raw and res is None and attempts < limit:
                 attempts += 1
                 with self._lock:
                     self.repair_attempts += 1
                 repaired = parse_json_robust(raw)
-                if valid_role_result(job.job_type, repaired, job.schema):
+                if self._acceptable(job, repaired):
                     return repaired
             if attempts < limit:
                 with self._lock:
