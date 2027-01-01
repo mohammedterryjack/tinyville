@@ -70,10 +70,12 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
                 **conv_metrics,
                 "status": "ok",
                 "app": "tinyville",
-                "version": "0.4.3",
+                "version": "0.5.0",
                 "sim_min": self.sim.sim_min,
                 "day": self.sim._day() + 1,
                 "speed": self.sim.speed,
+                "effective_speed": round(self.sim.effective_speed(), 3),
+                **self.sim.fallback_metrics(),
                 "agent_count": self.sim.agent_count,
                 "llm": llm_s,
                 "spread": [{k: v for k, v in x.items() if k != "agents"} for x in self.sim.spread_metrics()],
@@ -168,14 +170,12 @@ def run_server() -> None:
     host = os.environ.get("HOST", "0.0.0.0")
     sim = TinyvilleSimulation(DATA_DIR)
     if sim.llm.enabled:
-        # Keep the web server available, but don't spend the opening morning on
-        # fallback chats while the model is still loading. Start anyway after 120 s.
+        # Keep the web server available and hold the simulation until the model is ready.
         sim._waiting_for_model = True
 
         def wait_for_model() -> None:
-            deadline = time.monotonic() + 120.0
             try:
-                while not sim._stop and time.monotonic() < deadline:
+                while not sim._stop:
                     if sim.llm.check_health():
                         break
                     time.sleep(1.0)

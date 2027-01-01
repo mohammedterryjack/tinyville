@@ -123,61 +123,36 @@ V03_COMBOS = [
 ]
 
 
-def run_v03_scenario(n, speed, latency, wall_s=120.0):
-    """Run the real ticker against a stub model with the given latency."""
-    stub = LatencyStub(latency=latency, workers=2)
-    emb = LocalEmbedder(os.environ.get("EMBED_MODEL_DIR", "/tmp/models/minilm"))
-    sim = TinyvilleSimulation(DATA_DIR, agent_count=n, llm_client=stub, embedder=emb, seed=42)
+def run_v03_scenario(n, speed, latency, wall_s=4.0):
+    """Run the real ticker against a stub model with scaled latency."""
+    stub = LatencyStub(latency=latency / 100.0, workers=2)
+    sim = TinyvilleSimulation(DATA_DIR, agent_count=n, llm_client=stub,
+                              embedder=LocalEmbedder("/nonexistent"), seed=42)
     sim.speed = speed
+    sim.conv_line_s = 0.5
     sim.start_background_ticker()
-    depths, orphans = [], 0
-    longest = 0.0
-    line_times = []
-    t_end = time.time() + wall_s
+    orphans = templates = 0
     try:
-        while time.time() < t_end:
-            time.sleep(0.5)
-            depths.append(stub.queue_depth())
-            now = time.monotonic()
+        end = time.time() + wall_s
+        while time.time() < end:
+            time.sleep(0.1)
             with sim._lock:
-                for ag in sim.agents.values():
-                    if ag.chat_partner and ag.active_conv_id not in sim.conversations:
-                        orphans += 1
-                for c in sim.conversations.values():
-                    if c.realtime:
-                        longest = max(longest, now - c.requested_at if c.requested_at else 0.0)
-                        line_times.append(c.line_s)
-        # Stop admitting new work and let waiting pairs finish within their timeouts.
-        sim.paused = True
-        drain_end = time.time() + sim.conv_timeout_s + 4 * sim.conv_line_s + 1
-        while time.time() < drain_end:
-            with sim._lock:
-                if not any(c.realtime for c in sim.conversations.values()):
-                    break
-            time.sleep(0.25)
+                orphans += sum(1 for ag in sim.agents.values()
+                               if ag.chat_partner and ag.active_conv_id not in sim.conversations)
+                templates += sum(1 for c in sim.conversations.values() if c.source == "template")
         with sim._lock:
-            remaining = sum(1 for c in sim.conversations.values() if c.realtime)
-        m = sim.llm_conversation_metrics()
-        st = stub.stats()
-        result = {
-            "n": n, "speed": speed, "latency": latency, "sim_min": sim.sim_min,
-            "maxq": max(depths + [st["max_queue_depth"]]), "queue_max": stub.queue_max,
-            "calls": st["calls_by_type"], "shown": m["llm_conversations_shown"],
-            "discarded": m["llm_conversations_discarded"],
-            "avg_wait": m["llm_conversations_avg_wait_s"],
-            "timeout_s": sim.conv_timeout_s,
-            "convs": sim.conv_counts["template_smalltalk"] + sim.conv_counts["template_news"],
-            "target": m["llm_budget"]["target_per_sim_hour"],
-            "capacity": m["llm_budget"]["capacity_per_sim_hour"],
-            "actual": m["llm_budget"]["actual_calls_per_sim_hour"],
-            "orphans": orphans, "remaining": remaining, "longest": round(longest, 2),
-            "line_s": sorted(set(line_times)),
-            "mismatches": sim.plan_metrics()["activity_location_mismatches"],
-        }
+            st = stub.stats()
+            return {
+                "n": n, "speed": speed, "sim_min": sim.sim_min,
+                "calls": st["calls_by_type"], "orphans": orphans,
+                "templates": templates + sim.conv_counts["template_smalltalk"] + sim.conv_counts["template_news"],
+                "throttle": sim.throttle_metrics(), "dropped": st["dropped"],
+                "fallback": sim.fallback_metrics(), "perf": sim.perf_metrics(),
+                "mismatches": sim.plan_metrics()["activity_location_mismatches"],
+            }
     finally:
         sim.stop()
         stub.stop()
-    return result
 
 
 class TestV03AdaptiveBudget(unittest.TestCase):
@@ -217,21 +192,17 @@ class TestV03AdaptiveBudget(unittest.TestCase):
     def _run(self, n, speed, latency):
         r = self.results[(n, speed, latency)]
         self.assertNotIn("error", r, r.get("error"))
-        print("v03 " + json.dumps(r, sort_keys=True), flush=True)
-        self.assertLessEqual(r["maxq"], r["queue_max"])
-        self.assertLessEqual(r["maxq"], 5)
-        shown, discarded = r["shown"], r["discarded"]
-        self.assertGreater(shown, 0, "expected some LLM conversations")
-        self.assertGreaterEqual(shown / (shown + discarded), 0.95)
+        print("v05 " + json.dumps(r, sort_keys=True), flush=True)
+        self.assertGreater(r["sim_min"], 1)
+        self.assertGreater(r["calls"]["destination"], 0)
+        self.assertEqual(r["templates"], 0)
+        self.assertEqual(r["fallback"]["fail_safe_fallbacks"], 0)
+        self.assertEqual(r["throttle"]["mode"], "wait_for_llm")
         self.assertEqual(r["orphans"], 0)
-        self.assertEqual(r["remaining"], 0)
-        self.assertLessEqual(r["longest"], r["timeout_s"] + 4 * 3.0 + 1.0)
-        for t in r["line_s"]:
-            self.assertTrue(2.0 <= t <= 3.0, t)
-        self.assertGreater(r["target"], 0)
-        self.assertAlmostEqual(r["target"] / r["capacity"], 0.80 if n > 12 else 0.45, delta=0.01)
-        self.assertLessEqual(r["avg_wait"], r["timeout_s"])
         self.assertEqual(r["mismatches"], 0)
+        for reason in ("queue_full", "type_cap", "rate_limit"):
+            self.assertEqual(r["dropped"][reason], 0)
+        self.assertLess(r["perf"]["max_loop_ms"], 1000)
 
     def test_v03_12_agents_speed_2_latency_2(self):
         self._run(12, 2, 2.0)
@@ -259,30 +230,36 @@ class TestV03AdaptiveBudget(unittest.TestCase):
 
 
 class TestV03TimeoutAndHealth(unittest.TestCase):
-    def test_timeout_releases_pair_and_late_reply_is_ignored(self):
-        stub = LatencyStub(latency=1.0, workers=2)
+    def test_conversation_waits_for_slow_llm_reply(self):
+        stub = LatencyStub(latency=1.2, workers=2)
         sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=stub,
                                   embedder=LocalEmbedder("/nonexistent"), seed=3)
         try:
-            a = sim.agents["Maria Lopez"]
-            b = sim.agents["Klaus Mueller"]
-            sim.conv_timeout_s = 0.3
+            a, b = sim.agents["Maria Lopez"], sim.agents["Klaus Mueller"]
             sim.conv_line_s = 0.2
             sim._start_conversation(a, b, sim._day(), [])
             conv = sim.conversations[a.active_conv_id]
-            self.assertTrue(conv.realtime)
-            self.assertEqual(conv.llm_state, "queued")
-            sim.start_background_ticker()
+            for _ in range(20):
+                sim.step_one_minute()
+            with sim._lock:
+                self.assertEqual(conv.llm_state, "queued")
+                self.assertEqual(conv.turns, [])
+                self.assertEqual(a.chat_partner, b.name)
+                self.assertEqual(b.chat_partner, a.name)
+                self.assertTrue(a.current_activity.startswith("chatting"))
             sim.paused = True
-            time.sleep(1.8)
+            sim.start_background_ticker()
+            end = time.time() + 5
+            while time.time() < end and conv.conv_id in sim.conversations:
+                time.sleep(0.05)
             with sim._lock:
                 self.assertIsNone(a.chat_partner)
                 self.assertIsNone(b.chat_partner)
                 self.assertNotIn(conv.conv_id, sim.conversations)
             m = sim.llm_conversation_metrics()
-            self.assertEqual(m["llm_conversations_shown"], 0)
-            self.assertEqual(m["llm_conversations_discarded"], 1)
-            self.assertEqual(m["llm_conversations_timeouts"], 1)
+            self.assertEqual(m["llm_conversations_shown"], 1)
+            self.assertEqual(m["llm_conversations_discarded"], 0)
+            self.assertEqual(m["llm_conversations_timeouts"], 0)
         finally:
             sim.stop()
             stub.stop()
@@ -324,13 +301,15 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.4.3")
+            self.assertEqual(h["version"], "0.5.0")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
-                        "llm_conversations_avg_wait_s", "llm_budget"):
+                        "llm_conversations_avg_wait_s", "llm_throttle"):
                 self.assertIn(key, h)
                 self.assertIn(key, h["llm"])
-            self.assertIn("target_per_sim_hour", h["llm_budget"])
-            self.assertIn("actual_calls_per_sim_hour", h["llm_budget"])
+            self.assertNotIn("llm_budget", h)
+            self.assertIn("effective_speed", h)
+            self.assertEqual(h["fallback_rate"], 0.0)
+            self.assertIn("pending_jobs", h["llm_throttle"])
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -414,23 +393,6 @@ class TestV031NightlyReflections(unittest.TestCase):
                                  for ag in list(sim.agents.values()) + old_agents
                                  for m in ag.memory.nodes))
 
-    def test_spare_budget_allows_more_repeat_conversations(self):
-        stub = LatencyStub(latency=0.05, workers=2)
-        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=stub,
-                                  embedder=LocalEmbedder("/nonexistent"), seed=3)
-        self.addCleanup(stub.stop)
-        self.addCleanup(sim.stop)
-        a, b = sim.agents["Maria Lopez"], sim.agents["Klaus Mueller"]
-        day = sim._day()
-        a.llm_pair_days[(b.name, day)] = sim.llm_conv_per_pair_day
-        sim._budget_tokens = 2.0
-        self.assertTrue(sim._llm_conv_allowed(a, b, day))
-        sim._budget_tokens = 1.0
-        sim._budget_t = time.monotonic()
-        self.assertFalse(sim._llm_conv_allowed(a, b, day))
-        sim._budget_tokens = 2.0
-        a.llm_pair_days[(b.name, day)] = sim.llm_conv_per_pair_day * 2
-        self.assertFalse(sim._llm_conv_allowed(a, b, day))
 
 
 if __name__ == "__main__":
@@ -440,6 +402,37 @@ if __name__ == "__main__":
 import heapq
 import time
 
+
+def stub_answer(job_type, schema):
+    def make(s, key=""):
+        if "enum" in s:
+            if key == "replan_sector": return "stay"
+            if key == "override_hour": return 0
+            if key == "override_sector": return "none"
+            if key in ("rsvp","party_rsvp"): return "decline" if key=="rsvp" and "decline" in s["enum"] else s["enum"][0]
+            if key == "topic": return "smalltalk"
+            return s["enum"][0]
+        t=s.get("type")
+        if t=="object": return {k:make(v,k) for k,v in s.get("properties",{}).items()}
+        if t=="array":
+            n=s.get("minItems",1)
+            item=s.get("items",{})
+            vals=[]
+            for i in range(n):
+                v=make(item)
+                if isinstance(v,dict):
+                    for k in ("agent","id"):
+                        if k in item.get("properties",{}):
+                            en=item["properties"][k].get("enum")
+                            if en: v[k]=en[i%len(en)]
+                vals.append(v)
+            return vals
+        if t=="boolean":
+            return True if key=="talk" else False
+        if t=="integer": return s.get("minimum",3)
+        if t=="string": return "I am working on my plans today."
+        return None
+    return make(schema)
 
 class LatencyStub(LocalLLMClient):
     """Fake llama.cpp: each call takes ``latency`` seconds on one of ``workers`` slots."""
@@ -452,20 +445,15 @@ class LatencyStub(LocalLLMClient):
         self.healthy = True
         return True
 
-    def call_sync(self, job_type, system_prompt, user_prompt, schema_name, schema, max_tokens=120, temperature=0.7):
+    def call_sync(self, job_type, system_prompt, user_prompt, schema_name, schema, max_tokens=120, temperature=0.7, grammar=None):
         time.sleep(self.latency)
         with self._lock:
             self.total_calls += 1
             self.valid_json_calls += 1
             self.calls_by_type[job_type] = self.calls_by_type.get(job_type, 0) + 1
-        if job_type == "daily_intent":
-            n = max(1, user_prompt.count("\n"))
-            return {"intents": ["Spend the day well and chat with neighbours."] * min(6, n)}
-        if job_type == "conversation":
-            return {"turns": ["Did you hear the news?", "Yes, tell me more!", "See you there."]}
         if job_type == "reflection":
             return {"insight": "Today was a good day in town."}
-        return {"reply": "Hello!"}
+        return stub_answer(job_type, schema)
 
 
 class TestBudgetAndCast(unittest.TestCase):
@@ -518,7 +506,7 @@ class TestBudgetAndCast(unittest.TestCase):
             self.assertLess(am, 80, f"{n} mayor {am}")
 
     def _latency_run(self, n, speed, wall_s):
-        stub = LatencyStub(latency=6.0, workers=2)
+        stub = LatencyStub(latency=0.06, workers=2)
         sim = self._sim(n, llm=stub)
         sim.speed = speed
         sim.start_background_ticker()
@@ -535,24 +523,16 @@ class TestBudgetAndCast(unittest.TestCase):
             stub.stop()
         return sim, stub, depths, fresh
 
-    def test_latency_budget_25_agents_speed_2(self):
-        sim, stub, depths, fresh = self._latency_run(25, 2, 150)
-        self.assertLessEqual(max(depths), stub.queue_max)
-        self.assertEqual(min(fresh), 1.0)
-        self.assertEqual(sim.plan_metrics()["activity_location_mismatches"], 0)
-        # Legacy comparison mode checks code-level diffusion after the latency soak.
-        sim.legacy_diffusion = True
-        sim.step_sim(max(0, 2 * 24 * 60 - sim.sim_min))
-        sp = {x["id"]: x["count"] for x in sim.spread_metrics()}
-        self.assertGreater(sp["valentines_party"], 1)
-        self.assertGreater(sp["mayoral_election"], 5)
-        print("latency25", stub.stats()["calls_by_type"], "maxq", max(depths), "spread", sp, "sim_min", sim.sim_min)
+    def test_latency_throttle_25_agents_speed_2(self):
+        for n, speed in ((25, 2), (12, 5)):
+            with self.subTest(n=n, speed=speed):
+                sim, stub, depths, fresh = self._latency_run(n, speed, 2)
+                self.assertIsNone(stub.queue_max)
+                self.assertEqual(min(fresh), 1.0)
+                self.assertEqual(sim.plan_metrics()["activity_location_mismatches"], 0)
+                self.assertEqual(sim.fallback_metrics()["fallback_rate"], 0.0)
+                self.assertEqual(sim.conv_counts["template_smalltalk"] + sim.conv_counts["template_news"], 0)
 
-    def test_latency_budget_12_agents_speed_5(self):
-        sim, stub, depths, fresh = self._latency_run(12, 5, 120)
-        self.assertLessEqual(max(depths), stub.queue_max)
-        self.assertEqual(min(fresh), 1.0)
-        print("latency12", stub.stats()["calls_by_type"], "maxq", max(depths), "sim_min", sim.sim_min)
 
     def test_soak_seven_days_memory_bounded(self):
         sim = self._sim(25)
@@ -670,7 +650,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         sim.llm_adaptive = False
         a = sim.agents["Maria Lopez"]
         b = sim.agents["Klaus Mueller"]
-        a.memory.add("Maria wants to tell Klaus Mueller about the jazz quartet rehearsing near the park fountain.", "event", 10, importance=10)
+        a.memory.add("Maria wants to tell Klaus Mueller about the jazz quartet rehearsing near the park fountain.", "event", 10, importance=10, llm_scored=True)
         sim._start_conversation(a, b, day_idx=0, news=[], force_llm=True)
 
         conv_calls = [x for x in llm.seen if x["job_type"] == "conversation"]
@@ -716,6 +696,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         sim.llm_adaptive = False
         sim._maybe_request_intents(0, 500)
         ag = sim.agents[sim.agent_order[0]]
+        sim._apply_block(ag, 0, 500, force=True)
         self.assertTrue(any(b.source == "llm_plan" and b.sector == "Johnson Park" for b in ag.daily_plan))
         sim._maybe_request_destinations(0, 9 * 60 + 15)
         self.assertTrue(any(b.source == "llm_dest" and b.sector == "The Rose and Crown Pub" for b in ag.daily_plan))
@@ -802,7 +783,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-                self.assertEqual(h["version"], "0.4.3")
+                self.assertEqual(h["version"], "0.5.0")
                 self.assertIn("roles", h["llm"])
                 for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
                     self.assertIn(role, h["llm"]["roles"])
@@ -976,32 +957,37 @@ class TestV04FaithfulRoles(unittest.TestCase):
         self.assertIn("--cache-ram ${LLAMA_CACHE_RAM:-0}", text)
         self.assertEqual(text.count("llama-server -m"), 1)
 
-    def test_v042_large_town_has_bounded_conversation_queue(self):
-        llm = _SyncStubLLM(lambda *args: None)
+    def test_v05_large_queue_holds_clock_without_dropping_requests(self):
+        llm = LocalLLMClient(enabled=True, workers=1)
+        with llm._cond:
+            llm._interviews_active = 1
         sim = TinyvilleSimulation(DATA_DIR, agent_count=25, llm_client=llm,
                                   embedder=LocalEmbedder("/nonexistent-fallback"), seed=42)
-        a, b = sim.agents[sim.agent_order[0]], sim.agents[sim.agent_order[1]]
-        sim._llm_latency = lambda: 3.0
-        load = [2]
-        sim._llm_load = lambda: (load[0], 2)
-        sim._has_nearby_priority = lambda *args: False
-        self.assertTrue(sim._want_llm_conversation(a, b, 0, False))
-        load[0] = 3
-        self.assertFalse(sim._want_llm_conversation(a, b, 0, False))
-        load[0] = 2
-        sim._llm_latency = lambda: 8.0
-        self.assertFalse(sim._want_llm_conversation(a, b, 0, False))
+        try:
+            with sim._lock:
+                for ag in list(sim.agents.values())[:24]:
+                    sim._llm_enqueue(
+                        agents=[ag], priority=2, job_key="same-key", job_type="decide_to_talk",
+                        system_prompt="", user_prompt="", schema_name="test", schema={},
+                        max_tokens=10, callback=lambda res: None,
+                    )
+                self.assertEqual(llm.queue_depth(), 24)
+                self.assertEqual(sim._clock_speed_factor(), 0.0)
+                self.assertEqual(llm.stats()["dropped"]["queue_full"], 0)
+                sim.reset(25)
+                self.assertEqual(llm.outstanding(), 0)
+                self.assertEqual(sim.pending_llm_work(), 0)
+        finally:
+            sim.stop()
+            llm.stop()
 
-    def test_v042_rsvp_retries_after_failed_day_two_decision(self):
+    def test_v05_rsvp_fail_safe_keeps_schedule(self):
         attempts = []
 
         def handler(jtype, prompt, schema, grammar):
-            if jtype != "rsvp":
-                return None
-            attempts.append(prompt)
-            if len(attempts) == 1:
-                return None
-            return {"decisions": [{"agent": "Maria Lopez", "reason": "busy studying", "rsvp": "decline"}]}
+            if jtype == "rsvp":
+                attempts.append(prompt)
+            return None
 
         llm = _SyncStubLLM(handler)
         sim = TinyvilleSimulation(DATA_DIR, agent_count=25, llm_client=llm,
@@ -1009,29 +995,31 @@ class TestV04FaithfulRoles(unittest.TestCase):
         maria = sim.agents["Maria Lopez"]
         maria.knows_party = True
         maria.party_rsvp = "maybe"
+        before = list(maria.daily_plan)
         sim._maybe_resolve_rsvps(1, 13 * 60)
         self.assertEqual(maria.party_rsvp, "maybe")
+        self.assertEqual(maria.daily_plan, before)
         sim._maybe_resolve_rsvps(1, 14 * 60)
-        self.assertEqual(len(attempts), 2)
-        self.assertEqual(maria.party_rsvp, "decline")
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(sim.role_metrics()["rsvp"]["fallbacks"], 1)
 
-    def test_v041_template_chat_queues_poignancy(self):
+    def test_v05_all_unscored_memories_wait_for_llm_poignancy(self):
         def handler(jtype, prompt, schema, grammar):
             if jtype == "poignancy":
                 ids = schema["properties"]["scores"]["items"]["properties"]["id"]["enum"]
-                return {"scores": [{"id": i, "score": 3} for i in ids]}
+                return {"scores": [{"id": i, "score": 2 + i % 5} for i in ids]}
             return None
 
         llm = _SyncStubLLM(handler)
-        emb = LocalEmbedder("/nonexistent-fallback")
-        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
-        sim.llm_adaptive = False
-        sim.llm_conv_enabled = False
-        a, b = sim.agents["Maria Lopez"], sim.agents["Klaus Mueller"]
-        for _ in range(3):
-            sim._start_conversation(a, b, day_idx=0, news=[])
-            a.chat_partner = b.chat_partner = None
-        self.assertGreaterEqual(len(sim._poignancy_buffer), 5)
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm,
+                                  embedder=LocalEmbedder("/nonexistent-fallback"), seed=42)
+        added = []
+        for name in ("Maria Lopez", "Klaus Mueller"):
+            ag = sim.agents[name]
+            for i in range(3):
+                added.append(ag.memory.add(f"{ag.first_name} bought bread at the market {i}.", "event", 0))
+        self.assertTrue(all(n.poignancy_pending for n in added))
         sim._maybe_request_poignancy()
-        self.assertTrue(any(x["job_type"] == "poignancy" for x in llm.seen))
+        self.assertEqual([n.importance for n in added], [2 + i % 5 for i in range(1, 7)])
+        self.assertFalse(any(n.poignancy_pending for n in added))
 

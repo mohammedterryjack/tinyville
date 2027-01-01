@@ -61,3 +61,25 @@
 - Newer llama.cpp keeps a host-RAM prompt cache, 8192 MiB by default. The entrypoint now starts llama-server with --cache-ram 0. The per-slot KV cache is unchanged, so the current prompt can still be reused.
 - The entrypoint starts one llama-server and does not launch a second one. Python memories stay capped at 120 per resident, the embedding cache at 2048 entries, and the feed at 60 entries.
 
+
+**v0.4.3 to v0.5.0 (residents wait for the LLM)**
+- Removed template and prepared-line fallbacks for conversations, decisions to talk, destinations, poignancy, RSVPs and reflections when the LLM is enabled. Every request is queued; nothing is skipped because of a budget, queue limit or time pressure.
+- Residents wait in their current state until the model replies. Simulation time slows as pending work grows and holds when every awake resident is waiting, when the backlog is large, or before midnight while work remains. The web UI continues to update.
+- If the model server is unavailable or an HTTP request times out, residents keep waiting and the request is retried.
+- Only Stanford's fail-safes remain, after repeated invalid outputs. Each generation and each JSON repair counts as an attempt:
+
+| Role | Attempts | Fail-safe |
+| --- | --- | --- |
+| Conversation | 5 | Both residents say "Hi!" |
+| Decide to talk | 5 | Yes |
+| Destination | 5 | Kitchen |
+| Poignancy | 3 | 4 (the declared fail-safe in Stanford's poignancy functions) |
+| RSVP | 5 | Keep the current answer and schedule (Stanford decide_to_react) |
+| Reflection | 5 | "I am hungry" |
+| Daily plan | 5 | Stanford's default daily plan; wake-up hour 8 |
+| Interview | 3 | "..." (Stanford agent_chat) |
+
+- Removed the LLM budget, adaptive-skip, queue-cap, rate-limit, prefetch and conversation-timeout settings. `SIM_LLM_BACKLOG_MAX` now controls clock throttling, and the `llm_budget` metric is replaced by `llm_throttle`.
+- `fallback_rate` in /health counts only these fail-safes divided by completed decisions. Waiting for the model does not increase it.
+- Running without a model still requires explicitly setting `LLM_DISABLED=1`.
+- Local CPU verification with real Qwen3-1.7B and 25 residents: 8 minutes, 114 calls, 0 fail-safes and 0 template conversations. Average tick 0.61 ms, maximum tick 11.77 ms. Effective speed 0.37 simulated minutes per real second overall, 0.46 after the first two minutes (requested 2).

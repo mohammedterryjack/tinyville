@@ -1,18 +1,9 @@
 """Tinyville Simulation Engine — Jetson-adapted port of Stanford Smallville.
 
 Derived from Park et al. (2023) Generative Agents (Apache-2.0).
-
-v0.2 LLM budget redesign ("what really needs the LLM"):
-  * Daily plans: persona-seeded templates in code (0 LLM calls). The LLM writes at
-    most one short daily "intent" line per agent, batched 5 agents per call, and the
-    intent only colours the agent's flavour text; it never moves the agent, so the
-    activity label and the location always come from the same schedule entry.
-  * Encounters: greetings / small talk come from templates chosen by relationship
-    and place. News (Valentine's party, Sam's mayoral run) spreads through code.
-    Only news-bearing conversations may be escalated to the LLM for natural wording,
-    within per-pair, per-agent and global budgets.
-  * Reflections: code (salient-memory selection), at night, at most once per agent/day.
-  * Player interviews: always LLM, synchronous, never queued behind other work.
+Residents wait for structured LLM results for decisions, conversations, plans,
+destinations, RSVPs, poignancy and reflections. The simulation clock slows or
+holds while the model works; the web UI remains responsive.
 """
 from __future__ import annotations
 
@@ -503,6 +494,9 @@ class Agent:
         self.rsvp_requested_day: int = -1
 
         self.asleep: bool = False
+        self.wait_jobs: Dict[int, str] = {}
+        self.dest_waiting: Optional[PlanBlock] = None
+        self.rsvp_failsafe: bool = False
 
     @property
     def attending_party(self) -> bool:
@@ -639,33 +633,35 @@ class TinyvilleSimulation:
         ]
         self.agent_count = max(1, min(len(self.all_specs), agent_count or default_n))
 
-        # LLM budget knobs
+        # v0.5: every LLM role waits for the model. Load only slows the simulation clock.
         self.intent_batch = max(1, min(6, _env_int("LLM_INTENT_BATCH", 5)))
-        self.llm_conv_enabled = os.environ.get("LLM_CONVERSATIONS", "1") == "1"
-        # v0.3: daily caps are only a safety net; the adaptive budget is the real limit.
-        self.llm_conv_per_agent_day = _env_int("LLM_CONV_PER_AGENT_DAY", 40)
-        self.llm_conv_per_pair_day = _env_int("LLM_CONV_PER_PAIR_DAY", 6)
-        # "auto" (default): nightly LLM reflections only while the GPU has headroom.
-        # "1": always, "0": never.
-        self.llm_reflections = os.environ.get("LLM_REFLECTIONS", "auto").strip().lower()
-        self.llm_adaptive = os.environ.get("LLM_ADAPTIVE", "1") == "1"
-        self.budget_fraction = min(0.9, max(0.05, _env_float("LLM_BUDGET_FRACTION", 0.80 if self.agent_count > 12 else 0.45)))
-        self.latency_default_s = max(0.2, _env_float("LLM_LATENCY_DEFAULT_S", 2.5))
-        self.llm_prefetch = os.environ.get("LLM_PREFETCH", "1") == "1"
-        self.prefetch_ttl_s = max(5.0, _env_float("LLM_PREFETCH_TTL_S", 45.0))
-        self.conv_timeout_s = max(1.0, _env_float("LLM_CONV_TIMEOUT_S", 15.0))
+        self.clock_backlog_max = max(1, _env_int("SIM_LLM_BACKLOG_MAX", 4))
+        self.llm_conv_enabled = True if self.llm.enabled else False
+        self.llm_reflections = "1" if self.llm.enabled else "0"
+        self.llm_adaptive = False
+        self.budget_fraction = 1.0
+        self.latency_default_s = 2.5
+        self.llm_prefetch = False
+        self.prefetch_ttl_s = 45.0
         self.conv_line_s = max(0.5, _env_float("LLM_CONV_LINE_S", 2.5))
         self.chat_cooldown = _env_int("CHAT_COOLDOWN_MIN", 50)
-        if legacy_diffusion is not None:
+        if not self.llm.enabled and legacy_diffusion is not None:
             self.legacy_diffusion = bool(legacy_diffusion)
-        else:
+        elif not self.llm.enabled:
             self.legacy_diffusion = os.environ.get("LEGACY_DIFFUSION", "0") == "1"
+        else:
+            self.legacy_diffusion = False
         self.news_share_prob = _env_float("NEWS_SHARE_PROB", 0.06)
         self.mayor_share_prob = _env_float("MAYOR_SHARE_PROB", 0.02)
-        self.llm_decide_to_talk = os.environ.get("LLM_DECIDE_TO_TALK", "1") == "1"
-        self.llm_destinations = os.environ.get("LLM_DESTINATIONS", "1") == "1"
-        self.llm_poignancy = os.environ.get("LLM_POIGNANCY", "auto").strip().lower()
+        self.llm_decide_to_talk = bool(self.llm.enabled)
+        self.llm_destinations = bool(self.llm.enabled)
+        self.llm_poignancy = "1" if self.llm.enabled else "0"
         self.schedule_jitter_min = max(0, min(45, _env_int("SCHEDULE_JITTER_MIN", 15)))
+        self._generation = 0
+        self._wait_seq = 0
+        self._clock_held = False
+        self._clock_factor = 1.0
+        self._speed_samples: List[Tuple[float, int]] = [(time.monotonic(), 0)]
         self.role_stats: Dict[str, Dict[str, int]] = self._new_role_stats()
         self._pending_decide_pairs: Set[Tuple[str, str]] = set()
         self._poignancy_buffer: List[Tuple[str, int, str]] = []
@@ -711,6 +707,142 @@ class TinyvilleSimulation:
         self._stop = False
         self._ticker_thread: Optional[threading.Thread] = None
         self.reset(self.agent_count)
+
+    # ------------------------------------------------------------------ waiting and clock
+    def _llm_enqueue(self, agents, **kw) -> bool:
+        """Track which residents are waiting, and ignore replies from a previous town."""
+        self._wait_seq += 1
+        token = self._wait_seq
+        generation = self._generation
+        role = kw["job_type"]
+        callback = kw["callback"]
+        on_drop = kw.get("on_drop")
+        for ag in agents:
+            ag.wait_jobs[token] = role
+            self._refresh_label(ag)
+
+        def release():
+            for ag in agents:
+                ag.wait_jobs.pop(token, None)
+                if self.agents.get(ag.name) is ag:
+                    self._refresh_label(ag)
+
+        def done(res):
+            with self._lock:
+                if generation != self._generation:
+                    return
+                release()
+                callback(res)
+
+        def dropped(reason):
+            with self._lock:
+                if generation != self._generation:
+                    return
+                release()
+                if on_drop:
+                    on_drop(reason)
+
+        stale = kw.get("stale")
+
+        def is_stale():
+            return generation != self._generation or (stale is not None and stale())
+
+        kw["callback"] = done
+        kw["on_drop"] = dropped
+        kw["stale"] = is_stale
+        kw["job_key"] = f"{generation}:{kw['job_key']}:{token}"
+        ok = self.llm.enqueue(**kw)
+        if not ok:
+            release()
+        return ok
+
+    def pending_llm_work(self) -> int:
+        if not self.llm.enabled:
+            return 0
+        fn = getattr(self.llm, "outstanding", None)
+        n = int(fn()) if callable(fn) else int(self._llm_load()[0])
+        n += int(bool(self._poignancy_buffer))
+        n += int(bool(self.__dict__.get("_pending_reflections")))
+        state = self.__dict__.get("_reflection_work")
+        if state is not None:
+            n += int(bool(state["backlog"]) or state["inflight"] or not state["results"].empty())
+        n += int(bool(self.__dict__.get("_midday_reflection_jobs")))
+        n += sum(1 for ag in self.agents.values() if ag.dest_waiting is not None and not any(
+            r == "destination" for r in ag.wait_jobs.values()))
+        return n
+
+    def _pump_llm(self) -> None:
+        """Submit deferred work without advancing simulated time. At most one batch per role."""
+        if not self.llm.enabled:
+            return
+        day_idx, mod = self._day(), self._mod()
+        self._maybe_request_intents(day_idx, mod)
+        self._maybe_request_destinations(day_idx, mod)
+        self._maybe_resolve_rsvps(day_idx, mod)
+        self._maybe_request_poignancy()
+        self._nightly_reflection_tick(day_idx, mod, evening_enqueue=False)
+        self._drain_reflections(day_idx)
+
+    def _clock_speed_factor(self) -> float:
+        if not self.llm.enabled:
+            self._clock_held = False
+            self._clock_factor = 1.0
+            return 1.0
+        n = self.pending_llm_work()
+        nxt = START_DT + timedelta(minutes=self.sim_min + 1)
+        midnight = nxt.hour == 0 and nxt.minute == 0
+        awake = [ag for ag in self.agents.values() if not ag.asleep]
+        everyone_waiting = bool(awake) and all(self._agent_waiting(ag) for ag in awake)
+        soft = self.clock_backlog_max
+        hard = soft * 3
+        if n == 0:
+            self._clock_held = False
+        elif midnight or everyone_waiting:
+            self._clock_held = True
+            self._clock_factor = 0.0
+            return 0.0
+        elif self._clock_held:
+            # Hysteresis: after a large backlog, resume once it has drained to the soft limit.
+            if n <= soft:
+                self._clock_held = False
+            elif self.__dict__.get("_held_for_backlog", False):
+                self._clock_factor = 0.0
+                return 0.0
+            else:
+                self._clock_held = False
+        if n >= hard:
+            self._clock_held = True
+
+        if n == 0:
+            factor = 1.0
+        elif self._clock_held:
+            factor = 0.0
+        elif n < soft:
+            factor = 1.0 / (1.0 + 0.25 * n)
+        else:
+            factor = 1.0 / (1.0 + 0.5 * n)
+        self._held_for_backlog = self._clock_held and n > soft
+        self._clock_factor = factor
+        return factor
+
+    def effective_speed(self) -> float:
+        samples = self._speed_samples
+        if len(samples) < 2:
+            return 0.0
+        (t0, s0), (t1, s1) = samples[0], samples[-1]
+        return (s1 - s0) / (t1 - t0) if t1 > t0 else 0.0
+
+    def throttle_metrics(self) -> Dict[str, Any]:
+        return {
+            "mode": "wait_for_llm" if self.llm.enabled else "llm_disabled",
+            "requested_speed": self.speed,
+            "effective_speed": round(self.effective_speed(), 3),
+            "clock_factor": round(self._clock_factor, 3),
+            "clock_held": self._clock_held,
+            "pending_jobs": self.pending_llm_work(),
+            "backlog_max": self.clock_backlog_max,
+            "waiting_agents": sum(1 for ag in self.agents.values() if ag.wait_jobs or ag.dest_waiting is not None),
+        }
 
     # ------------------------------------------------------------------ lifecycle
     def start_background_ticker(self) -> None:
@@ -765,70 +897,27 @@ class TinyvilleSimulation:
             return fn()
         return self.llm.queue_depth(), self._llm_slots()
 
-    def budget_rates(self) -> Dict[str, float]:
-        """Capacity and target in LLM calls per sim-hour, from live latency and sim speed."""
-        lat = self._llm_latency()
-        slots = self._llm_slots()
-        speed = max(0.1, float(self.speed or 0.0))
-        per_real_s = slots / lat
-        real_s_per_sim_hour = 60.0 / speed
-        cap = per_real_s * real_s_per_sim_hour
-        return {
-            "latency_s": lat,
-            "slots": slots,
-            "capacity_per_sim_hour": cap,
-            "target_per_sim_hour": cap * self.budget_fraction,
-            "target_per_real_s": per_real_s * self.budget_fraction,
-        }
 
-    def _refresh_budget(self) -> None:
-        now = time.monotonic()
-        dt = max(0.0, now - self._budget_t)
-        self._budget_t = now
-        rate = self.budget_rates()["target_per_real_s"]
-        burst = 4.0
-        self._budget_tokens = min(burst, self._budget_tokens + dt * rate)
-        self._budget_target_integral += dt * rate
 
     def _take_budget(self, cost: float = 1.0) -> bool:
-        if not self.llm_adaptive:
-            return True
-        self._refresh_budget()
-        if self._budget_tokens >= cost:
-            self._budget_tokens -= cost
-            return True
-        return False
+        return True
 
-    def _refund_budget(self, cost: float = 1.0) -> None:
-        if self.llm_adaptive:
-            self._budget_tokens = min(4.0, self._budget_tokens + cost)
 
     def _budget_available(self) -> bool:
-        if not self.llm_adaptive:
-            return True
-        self._refresh_budget()
-        return self._budget_tokens >= 1.0
+        return True
 
     def _gpu_has_free_slot(self) -> bool:
-        load, slots = self._llm_load()
-        return load < slots
+        return True
 
     def _gpu_idle(self) -> bool:
-        load, _slots = self._llm_load()
-        return load == 0
+        return True
 
     def llm_conversation_metrics(self) -> Dict[str, Any]:
         with self._lock:
             m = self.llm_conv_stats
             avg = round(m["wait_s"] / m["wait_count"], 2) if m["wait_count"] else 0.0
-            rates = self.budget_rates()
-            sim_hours = max(1 / 60.0, self.sim_min / 60.0)
-            try:
-                total_calls = int(self.llm.stats().get("total_calls", 0) or 0)
-            except Exception:
-                total_calls = 0
             resolved = m["shown"] + m["discarded"]
-            self._refresh_budget()
+
             return {
                 "llm_conversations_shown": m["shown"],
                 "llm_conversations_discarded": m["discarded"],
@@ -843,22 +932,11 @@ class TinyvilleSimulation:
                     "news": m["shown_news"], "smalltalk": m["shown_smalltalk"],
                     "prefetched": m["shown_prefetched"],
                 },
-                "llm_budget": {
-                    "adaptive": self.llm_adaptive,
-                    "fraction": self.budget_fraction,
-                    "latency_s": round(rates["latency_s"], 2),
-                    "slots": rates["slots"],
-                    "speed": self.speed,
-                    "capacity_per_sim_hour": round(rates["capacity_per_sim_hour"], 2),
-                    "target_per_sim_hour": round(rates["target_per_sim_hour"], 2),
-                    "actual_calls_per_sim_hour": round(total_calls / sim_hours, 2),
-                    "actual_llm_conversations_per_sim_hour": round(self.budget_stats["llm_conv_started"] / sim_hours, 2),
-                    "target_conversations_so_far": round(self._budget_target_integral, 1),
-                    "tokens": round(self._budget_tokens, 2),
-                    "load": list(self._llm_load()),
-                    **{k: v for k, v in self.budget_stats.items()},
-                },
+                "llm_throttle": self.throttle_metrics(),
             }
+
+    def _agent_waiting(self, ag: Agent) -> bool:
+        return bool(ag.wait_jobs) or ag.dest_waiting is not None
 
     def _finish_conversation(self, conv: ActiveConversation) -> None:
         if self.conversations.get(conv.conv_id) is not conv:
@@ -872,11 +950,11 @@ class TinyvilleSimulation:
             if ag and ag.active_conv_id == conv.conv_id:
                 ag.chat_partner = None
                 ag.active_conv_id = None
-                if conv.realtime:
+                if conv.realtime and not self._agent_waiting(ag):
                     # Real-time chats can end between ticks (or while paused).
                     # Apply the current schedule and resume the interrupted route now.
                     self._apply_block(ag, self._day(), self._mod())
-                    if not ag.path and ag.target_tile and ag.tile != ag.target_tile:
+                    if not ag.path and ag.target_tile and ag.tile != ag.target_tile and not self._agent_waiting(ag):
                         ag.path = self.maze.find_path(ag.tile, ag.target_tile)
                         if ag.path and ag.path[0] == ag.tile:
                             ag.path.pop(0)
@@ -886,49 +964,39 @@ class TinyvilleSimulation:
         del self.conversations[conv.conv_id]
 
     def _fallback_conversation(self, conv: ActiveConversation, reason: str) -> None:
+        """Stanford create_conversation fail-safe: both residents say "Hi!"."""
         if self.conversations.get(conv.conv_id) is not conv or conv.llm_state != "queued":
             return
         now = time.monotonic()
-        if conv.prefetched:
-            for key, pf in list(self.prefetches.items()):
-                if pf.conv_id == conv.conv_id:
-                    del self.prefetches[key]
+        conv.turns = [{"speaker": n, "text": "Hi!"} for n in conv.participants]
+        conv.summary = "Hi! / Hi!"
+        conv.source = "fail_safe"
         conv.llm_state = "dropped"
         conv.play_at = now
         m = self.llm_conv_stats
         m["discarded"] += 1
         m["wait_s"] += max(0.0, now - conv.requested_at)
         m["wait_count"] += 1
-        m["timeouts" if reason == "timeout" else "failures"] += 1
+        m["failures"] += 1
         self.conv_counts["llm_dropped"] += 1
         self._note_role("conversation", "fallbacks")
-        if not self.legacy_diffusion:
-            a = self.agents.get(conv.participants[0])
-            b = self.agents.get(conv.participants[1])
-            if a and b:
-                n_a = a.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=b.name)
-                n_b = b.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=a.name)
-                if self.llm.enabled and self.llm_poignancy != "0":
-                    self._queue_poignancy(a.name, n_a.node_id, conv.summary)
-                    self._queue_poignancy(b.name, n_b.node_id, conv.summary)
-                self._log_feed("chat", conv.summary, [a.name, b.name])
+        a = self.agents.get(conv.participants[0])
+        b = self.agents.get(conv.participants[1])
+        if a and b:
+            for x, y in ((a, b), (b, a)):
+                x.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=y.name)
+            self._log_feed("chat", f'{a.first_name} and {b.first_name} said "Hi!"', [a.name, b.name])
 
     def _update_conversations(self) -> None:
         now = time.monotonic()
         for conv in list(self.conversations.values()):
+            if conv.llm_state == "queued":
+                continue
             if not conv.realtime:
                 if self.sim_min >= conv.end_min:
                     self._finish_conversation(conv)
                 continue
-            if conv.llm_state == "queued" and now - conv.requested_at >= self.conv_timeout_s:
-                self._fallback_conversation(conv, "timeout")
-            # Safety limit for very fast or manually stepped simulations.
-            sim_limit = max(180.0, (self.conv_timeout_s + 4 * self.conv_line_s) * min(max(self.speed, 1.0), 5.0) * 1.5)
-            if self.sim_min - conv.started_min >= sim_limit:
-                if conv.llm_state == "queued":
-                    self._fallback_conversation(conv, "timeout")
-                self._finish_conversation(conv)
-            elif conv.llm_state != "queued" and now - conv.play_at >= len(conv.turns) * conv.line_s:
+            if now - conv.play_at >= len(conv.turns) * conv.line_s:
                 self._finish_conversation(conv)
         self._expire_prefetches(now)
 
@@ -940,26 +1008,38 @@ class TinyvilleSimulation:
             dt = min(1.0, now - last)
             last = now
             with self._lock:
-                # Real-time deadlines apply whether the simulation is paused or running.
+                t0 = time.perf_counter()
+                # Finished dialogue is removed whether the simulation is paused or running.
                 if self.conversations or self.prefetches:
                     self._update_realtime_paused()
-                if self.paused or self.speed <= 0 or self.__dict__.get("_waiting_for_model", False):
-                    continue
-                self._sim_accum += dt * self.speed
-                steps = int(self._sim_accum)
-                if steps > 0:
-                    self._sim_accum -= steps
-                    for _ in range(min(steps, 12)):
-                        self.step_one_minute()
+                if not (self.paused or self.speed <= 0 or self.__dict__.get("_waiting_for_model", False)):
+                    if self.llm.enabled and self.sim_min > 0:
+                        self._pump_llm()
+                    factor = self._clock_speed_factor()
+                    if factor <= 0:
+                        self._sim_accum = 0.0
+                    else:
+                        self._sim_accum += dt * self.speed * factor
+                        steps = int(self._sim_accum)
+                        if steps > 0:
+                            self._sim_accum -= steps
+                            for _ in range(min(steps, 12)):
+                                if self.llm.enabled and self._clock_speed_factor() <= 0:
+                                    self._sim_accum = 0.0
+                                    break
+                                self.step_one_minute()
+                elapsed = time.perf_counter() - t0
+                self._loop_max_s = max(getattr(self, "_loop_max_s", 0.0), elapsed)
+                self._speed_samples.append((time.monotonic(), self.sim_min))
+                while len(self._speed_samples) > 2 and self._speed_samples[-1][0] - self._speed_samples[1][0] >= 60.0:
+                    self._speed_samples.pop(0)
 
     def _update_realtime_paused(self) -> None:
         now = time.monotonic()
         for conv in list(self.conversations.values()):
-            if not conv.realtime:
+            if not conv.realtime or conv.llm_state == "queued":
                 continue
-            if conv.llm_state == "queued" and now - conv.requested_at >= self.conv_timeout_s:
-                self._fallback_conversation(conv, "timeout")
-            if conv.llm_state != "queued" and now - conv.play_at >= len(conv.turns) * conv.line_s:
+            if now - conv.play_at >= len(conv.turns) * conv.line_s:
                 self._finish_conversation(conv)
         self._expire_prefetches(now)
 
@@ -967,8 +1047,14 @@ class TinyvilleSimulation:
         with self._lock:
             if agent_count is not None:
                 self.agent_count = max(1, min(len(self.all_specs), int(agent_count)))
-                if "LLM_BUDGET_FRACTION" not in os.environ:
-                    self.budget_fraction = 0.80 if self.agent_count > 12 else 0.45
+            self._generation += 1
+            cancel = getattr(self.llm, "cancel_queued", None)
+            if callable(cancel):
+                cancel()
+            self._clock_held = False
+            self._clock_factor = 1.0
+            self._speed_samples = [(time.monotonic(), 0)]
+            self._midday_reflection_jobs = []
             self.rng = random.Random(self.seed)
             self.sim_min = 0
             self._sim_accum = 0.0
@@ -998,8 +1084,16 @@ class TinyvilleSimulation:
                 ag.plan_day = 0
                 self.agents[ag.name] = ag
                 self.agent_order.append(ag.name)
+            self._resetting = True
             for n in self.agent_order:
                 self._apply_block(self.agents[n], 0, self._mod(), force=True)
+            self._resetting = False
+            if self.llm.enabled:
+                for n in self.agent_order:
+                    ag = self.agents[n]
+                    def on_memory(node, name=n):
+                        self._queue_poignancy(name, node.node_id, node.description)
+                    ag.memory.on_unscored = on_memory
             self._seed_relationships()
             self._log_feed("system", f"Tinyville started with {self.agent_count} residents on Mon Feb 13, 2023 at 08:15.")
 
@@ -1069,7 +1163,26 @@ class TinyvilleSimulation:
         for i, b in enumerate(ag.daily_plan):
             if b.start_min <= mod:
                 idx = i
-        if idx == ag.block_idx and not force and ag.block is ag.daily_plan[idx]:
+        blk = ag.daily_plan[idx]
+        if self.llm.enabled and day_idx > 0 and mod < ag.daily_plan[0].start_min:
+            # The new day's first activity has not started; keep sleeping at home.
+            ag.dest_waiting = None
+            ag.path = []
+            ag.asleep = True
+            ag.block = None
+            ag.block_idx = -1
+            if not ag.wait_jobs and not ag.chat_partner:
+                ag.current_activity = "sleeping"
+                ag.current_emoji = "😴"
+            return
+        if (self.llm.enabled and not self.__dict__.get("_resetting", False)
+                and blk.source == "template" and blk.activity != "sleeping"):
+            ag.path = []
+            ag.dest_waiting = blk
+            self._refresh_label(ag)
+            return
+        ag.dest_waiting = None
+        if idx == ag.block_idx and not force and ag.block is blk:
             return
         ag.block_idx = idx
         blk = ag.daily_plan[idx]
@@ -1096,7 +1209,23 @@ class TinyvilleSimulation:
             ag.current_activity = f"chatting with {ag.chat_partner.split(' ')[0]}"
             ag.current_emoji = "💬"
             return
+        if ag.wait_jobs or ag.dest_waiting is not None:
+            role = next(iter(ag.wait_jobs.values()), "destination")
+            ag.current_activity = {
+                "decide_to_talk": "deciding whether to talk",
+                "conversation": "chatting",
+                "destination": "deciding where to go",
+                "daily_intent": "planning the day",
+                "poignancy": "thinking",
+                "rsvp": "deciding about the party",
+                "reflection": "reflecting",
+            }.get(role, "thinking")
+            ag.current_emoji = "💭"
+            return
         if blk is None:
+            if ag.asleep:
+                ag.current_activity = "sleeping"
+                ag.current_emoji = "😴"
             return
         if ag.path:
             if blk.activity == "sleeping":
@@ -1127,7 +1256,10 @@ class TinyvilleSimulation:
             # 2. Plans, movement
             for name in self.agent_order:
                 ag = self.agents[name]
+                if ag.wait_jobs:
+                    continue
                 if ag.plan_day != day_idx:
+                    ag.dest_waiting = None
                     ag.daily_plan = ag.build_schedule(day_idx, self.maze, self.rng, self.schedule_jitter_min)
                     ag.plan_day = day_idx
                     ag.block_idx = -1
@@ -1139,6 +1271,8 @@ class TinyvilleSimulation:
                 self._apply_block(ag, day_idx, mod)
 
                 # Resume walking if the route was interrupted (e.g. a chat stopped them mid-way)
+                if ag.dest_waiting is not None:
+                    continue
                 if (
                     not ag.path and ag.target_tile and ag.tile != ag.target_tile
                     and self._sector_of(ag.tile) != ag.block.sector
@@ -1180,10 +1314,9 @@ class TinyvilleSimulation:
             # 3. Daily LLM plans/intents, batched destination choice, and RSVP resolution
             if self.llm.enabled:
                 self._maybe_request_intents(day_idx, mod)
-                if self.llm_destinations and self.sim_min % 15 == 0:
+                if self.llm_destinations:
                     self._maybe_request_destinations(day_idx, mod)
-                if not self.legacy_diffusion and self.sim_min % 20 == 10:
-                    self._maybe_resolve_rsvps(day_idx, mod)
+                self._maybe_resolve_rsvps(day_idx, mod)
 
             # 4. Nightly + poignancy-triggered reflection
             self._nightly_reflection_tick(day_idx, mod)
@@ -1196,11 +1329,9 @@ class TinyvilleSimulation:
                     self._maybe_prefetch(day_idx)
                 self._check_encounters(mod, day_idx)
 
-            if self.sim_min % 3 == 1:
-                if self.__dict__.get("_pending_reflections"):
-                    self._drain_reflections(day_idx)
-                elif self.llm.enabled and self.llm_poignancy != "0":
-                    self._maybe_request_poignancy()
+            if self.llm.enabled:
+                self._drain_reflections(day_idx)
+                self._maybe_request_poignancy()
 
             # 6. Drop stale LLM jobs
             if self.llm.enabled and self.sim_min % 2 == 0:
@@ -1221,7 +1352,7 @@ class TinyvilleSimulation:
             return
         cands = [
             self.agents[n] for n in self.agent_order
-            if self.agents[n].chat_partner is None and not self.agents[n].asleep
+            if self.agents[n].chat_partner is None and not self.agents[n].asleep and not self._agent_waiting(self.agents[n])
         ]
         self.rng.shuffle(cands)
         for i in range(len(cands)):
@@ -1249,27 +1380,14 @@ class TinyvilleSimulation:
                     self._start_conversation(a, b, day_idx, news)
                     break
 
-                # v0.4 emergent mode: NO coin-flip news spreading in code.
+                # Every eligible encounter asks the LLM whether to talk, as Stanford does.
                 pair = self._pair_key(a, b)
                 if pair in self._pending_decide_pairs:
                     continue
-                has_potential_news = bool(self._news_between(a, b))
-                first_meeting = b.name not in a.met
-                if (a.path or b.path) and not has_potential_news and self.rng.random() > 0.35:
-                    continue
-                if (
-                    self.llm_decide_to_talk
-                    and self.llm_conv_enabled
-                    and self.llm.enabled
-                    and (has_potential_news or first_meeting)
-                    and self._gpu_has_free_slot()
-                    and self._budget_available()
-                    and (self.agent_count <= 12 or not any(
-                        c.realtime and c.llm_state == "queued" for c in self.conversations.values()
-                    ))
-                ):
-                    if self._enqueue_decide_to_talk(a, b, day_idx):
-                        break
+                if self.llm.enabled:
+                    self._enqueue_decide_to_talk(a, b, day_idx)
+                    break
+                # Explicit LLM-disabled mode only.
                 self._start_conversation(a, b, day_idx, [])
                 break
 
@@ -1396,11 +1514,10 @@ class TinyvilleSimulation:
                 self._pending_decide_pairs.discard(pair)
                 if self.agents.get(a.name) is not a or self.agents.get(b.name) is not b:
                     return
-                if a.chat_partner is not None or b.chat_partner is not None or a.asleep or b.asleep:
-                    return
-                if not res or "talk" not in res:
+                if not res or not isinstance(res.get("talk"), bool):
+                    # Stanford decide_to_talk fail-safe is "yes".
                     self._note_role("decide_to_talk", "fallbacks")
-                    self._start_conversation(a, b, day_idx, [])
+                    self._start_conversation(a, b, self._day(), [], force_llm=True)
                     return
                 self._note_role("decide_to_talk", "completed")
                 if not bool(res.get("talk")):
@@ -1409,23 +1526,9 @@ class TinyvilleSimulation:
                     return
                 topic = str(res.get("topic", "smalltalk")).strip().lower()
                 hint_topics = []  # v0.4.1: never suggest a news topic
-                self._start_conversation(a, b, day_idx, [], chosen_topic=topic, force_llm=True, hint_topics=hint_topics)
+                self._start_conversation(a, b, self._day(), [], chosen_topic=topic, force_llm=True, hint_topics=hint_topics)
 
-        def on_drop(_reason: str) -> None:
-            with self._lock:
-                self._pending_decide_pairs.discard(pair)
-                self._note_role("decide_to_talk", "fallbacks")
-
-        def is_stale() -> bool:
-            return (
-                self.agents.get(a.name) is not a
-                or self.agents.get(b.name) is not b
-                or a.chat_partner is not None
-                or b.chat_partner is not None
-                or self.sim_min - enqueued_min > 12
-            )
-
-        ok = self.llm.enqueue(
+        ok = self._llm_enqueue(agents=[a, b],
             priority=2,
             job_key=f"decide:{pair[0]}:{pair[1]}:{enqueued_min}",
             job_type="decide_to_talk",
@@ -1435,13 +1538,10 @@ class TinyvilleSimulation:
             schema=DECIDE_TO_TALK_SCHEMA,
             max_tokens=20,
             callback=on_done,
-            stale=is_stale,
-            on_drop=on_drop,
             grammar=decide_to_talk_grammar(),
         )
         if not ok:
             self._pending_decide_pairs.discard(pair)
-            self._note_role("decide_to_talk", "fallbacks")
             return False
         if self.llm_adaptive:
             self._take_budget(0.35)
@@ -1471,7 +1571,10 @@ class TinyvilleSimulation:
 
         rel = self._relationship_line(a, b)
         effective_news = news if self.legacy_diffusion else []
-        if effective_news:
+        if self.llm.enabled:
+            turns, summary = [], ""
+            kind = "smalltalk"
+        elif effective_news:
             turns, summary = self._template_news(a, b, effective_news)
             kind = "news"
             self.conv_counts["template_news"] += 1
@@ -1488,7 +1591,7 @@ class TinyvilleSimulation:
             turns=turns,
             summary=summary,
             kind=kind,
-            source="template",
+            source="pending" if self.llm.enabled else "template",
             llm_state="none",
             end_min=self.sim_min + (12 if (effective_news or hint_topics) else 8),
             topics=list(effective_news or hint_topics or []),
@@ -1520,44 +1623,20 @@ class TinyvilleSimulation:
                 if self._adopt_prefetch(a, b, conv):
                     if effective_news:
                         self.escalation_stats["escalated"] += 1
-                elif self._want_llm_conversation(a, b, day_idx, bool(effective_news), first_meeting=(rel == "new")):
+                elif self.llm.enabled:
                     if effective_news:
                         self.escalation_stats["escalated"] += 1
                     self._enqueue_conversation(a, b, conv, day_idx)
             return
 
-        queued = False
-        if self.llm_conv_enabled and self.llm.enabled:
-            potential_news = bool(self._news_between(a, b)) or bool(hint_topics)
-            if potential_news:
-                self.escalation_stats["considered"] += 1
-            if force_llm:
-                charged = True
-                if self.agent_count > 12 and self.llm_adaptive:
-                    # Decisions don't reserve conversation capacity. Charge the
-                    # conversation itself and keep the same bounded waiting room.
-                    load, slots = self._llm_load()
-                    charged = load <= slots and self._take_budget()
-                    if not charged:
-                        key = "template_busy" if load > slots else "template_budget"
-                        self.budget_stats[key] = self.budget_stats.get(key, 0) + 1
-                if charged:
-                    if potential_news:
-                        self.escalation_stats["escalated"] += 1
-                    queued = self._enqueue_conversation(a, b, conv, day_idx, chosen_topic=chosen_topic)
-            elif self._want_llm_conversation(a, b, day_idx, potential_news, first_meeting=(rel == "new")):
-                if potential_news:
-                    self.escalation_stats["escalated"] += 1
-                queued = self._enqueue_conversation(a, b, conv, day_idx, chosen_topic=chosen_topic)
-        if not queued:
-            self._note_role("conversation", "fallbacks")
-            self.relationships.bump(a.name, b.name, 0.03)
-            n_a = a.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=b.name)
-            n_b = b.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=a.name)
-            if self.llm.enabled and self.llm_poignancy != "0":
-                self._queue_poignancy(a.name, n_a.node_id, summary)
-                self._queue_poignancy(b.name, n_b.node_id, summary)
-            self._log_feed("chat", summary, [a.name, b.name])
+        if self.llm.enabled:
+            self._enqueue_conversation(a, b, conv, day_idx, chosen_topic=chosen_topic)
+            return
+        # Explicit LLM-disabled mode only; not counted as a Stanford fail-safe.
+        self.relationships.bump(a.name, b.name, 0.03)
+        a.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=b.name)
+        b.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+        self._log_feed("chat", summary, [a.name, b.name])
 
     # ------------------------------------------------------------------ LLM conversation choice
     def _pair_key(self, a: Agent, b: Agent) -> Tuple[str, str]:
@@ -1573,97 +1652,9 @@ class TinyvilleSimulation:
             return 2
         return 3
 
-    def _has_spare_llm_budget(self) -> bool:
-        """Spare budget: bucket nearly full, GPU has a free slot, and nothing is queued."""
-        if not self.llm_adaptive:
-            return False
-        self._refresh_budget()
-        if self._budget_tokens < 1.75:
-            return False
-        load, slots = self._llm_load()
-        return load < slots and self.llm.queue_depth() == 0
 
-    def _llm_conv_allowed(self, a: Agent, b: Agent, day_idx: int) -> bool:
-        # Hold at most a couple of pairs for generated dialogue, leaving the
-        # rest of the town free to walk and talk.
-        active = sum(1 for c in self.conversations.values() if c.realtime and c.llm_state == "queued")
-        if active >= (2 if self.agent_count <= 12 else 4):
-            return False
-        if a.llm_conv_days.get(day_idx, 0) >= self.llm_conv_per_agent_day:
-            return False
-        if b.llm_conv_days.get(day_idx, 0) >= self.llm_conv_per_agent_day:
-            return False
-        pair_count = a.llm_pair_days.get((b.name, day_idx), 0)
-        if pair_count >= self.llm_conv_per_pair_day:
-            # With spare budget, let a familiar pair have a few more LLM conversations.
-            # An explicit cap of 0 still disables them.
-            spare_cap = self.llm_conv_per_pair_day * 2
-            return self.llm_conv_per_pair_day > 0 and pair_count < spare_cap and self._has_spare_llm_budget()
-        return True
 
-    def _has_nearby_priority(self, a: Agent, b: Agent, my_priority: int) -> bool:
-        """True if another nearby pair that can chat now has a more important conversation."""
-        if my_priority == 0:
-            return False
-        free = [self.agents[n] for n in self.agent_order
-                if self.agents[n] is not a and self.agents[n] is not b
-                and self.agents[n].chat_partner is None and not self.agents[n].asleep]
-        for i in range(len(free)):
-            x = free[i]
-            for j in range(i + 1, len(free)):
-                y = free[j]
-                d = abs(x.tile[0] - y.tile[0]) + abs(x.tile[1] - y.tile[1])
-                if d > 6:
-                    continue
-                last = x.pair_last_chat.get(y.name)
-                if last is not None and self.sim_min - last < self.chat_cooldown:
-                    continue
-                pr = self._conv_priority(False, y.name not in x.met, self.relationships.get(x.name, y.name))
-                if pr < my_priority:
-                    return True
-        return False
 
-    def _want_llm_conversation(self, a: Agent, b: Agent, day_idx: int, news: bool, first_meeting: bool = False) -> bool:
-        """Adaptive choice: use the LLM when it has a free slot and budget remains."""
-        if not (self.llm_conv_enabled and self.llm.enabled and self.llm.check_health()):
-            return False
-        if not self.llm_adaptive and not news:
-            return False
-        if not self._llm_conv_allowed(a, b, day_idx):
-            self.budget_stats["template_capped"] = self.budget_stats.get("template_capped", 0) + 1
-            return False
-        # Only start a live LLM conversation if the model can begin it promptly,
-        # so the reply lands well inside the real-time timeout.
-        load, slots = self._llm_load()
-        interviewing = getattr(self.llm, "_interviews_active", 0) > 0
-        # A larger town has more simultaneous encounters. Allow one conversation
-        # to wait for the next free slot, provided there is still time to answer.
-        limit = slots
-        if self.agent_count > 12 and self.llm_adaptive:
-            latency = self._llm_latency() or self.latency_default_s
-            if latency * 2 < self.conv_timeout_s * 0.8:
-                limit += 1
-        if load >= limit or interviewing:
-            self.budget_stats["template_busy"] += 1
-            return False
-        if self.llm_adaptive:
-            pr = self._conv_priority(news, first_meeting, self.relationships.get(a.name, b.name))
-            if news:
-                # News may go slightly into debt, but not run away with the budget.
-                self._refresh_budget()
-                if self._budget_tokens >= 0.0:
-                    self._budget_tokens -= 1.0
-                    return True
-                self.budget_stats["template_budget"] += 1
-                return False
-            # Keep the last bit of budget for a nearby pair with a more important chat.
-            if self._budget_available() and self._budget_tokens < 1.75 and self._has_nearby_priority(a, b, pr):
-                self.budget_stats["template_priority"] = self.budget_stats.get("template_priority", 0) + 1
-                return False
-        if not self._take_budget():
-            self.budget_stats["template_budget"] += 1
-            return False
-        return True
 
     def _count_llm_conv(self, a: Agent, b: Agent, day_idx: int) -> None:
         self.budget_stats["llm_conv_started"] += 1
@@ -1836,7 +1827,7 @@ class TinyvilleSimulation:
         self._note_role("conversation", "completed")
         summary = str(res.get("summary") or "").strip()[:140]
         if not summary:
-            summary = f"{first.first_name} and {second.first_name} talked at {conv.sector}."
+            summary = "..."
         conv.summary = summary
         raw_poig = res.get("poignancy")
         poig: Optional[int] = None
@@ -1848,12 +1839,9 @@ class TinyvilleSimulation:
             f"{second.first_name}: \"{turns[1]['text']}\")"
         )[:260]
         if not self.legacy_diffusion:
-            n_a = first.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=second.name)
-            n_b = second.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=first.name)
+            first.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=second.name, llm_scored=poig is not None)
+            second.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=first.name, llm_scored=poig is not None)
             self._log_feed("chat", summary, [first.name, second.name])
-            if poig is None and self.llm_poignancy != "0":
-                self._queue_poignancy(first.name, n_a.node_id, mem_entry)
-                self._queue_poignancy(second.name, n_b.node_id, mem_entry)
         else:
             first.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=second.name)
             second.memory.add(mem_entry, kind="chat", sim_min=self.sim_min, importance=poig, partner=first.name)
@@ -1891,9 +1879,9 @@ class TinyvilleSimulation:
                 elif rsvp == "decline":
                     listener.party_rsvp = "decline"
                     listener.remove_party_from_plan()
-                elif listener.party_rsvp == "none":
-                    # Undecided after hearing about the party; resolves via _maybe_resolve_rsvps.
+                elif rsvp == "maybe":
                     listener.party_rsvp = "maybe"
+                # "none" stays unresolved and is sent to the RSVP role.
 
         if mentions_mayor and (first.knows_mayor or second.knows_mayor):
             conv.kind = "news"
@@ -1943,33 +1931,19 @@ class TinyvilleSimulation:
                 if live is not conv or conv.llm_state != "queued":
                     return
                 now = time.monotonic()
-                if now - conv.requested_at >= self.conv_timeout_s:
-                    self._fallback_conversation(conv, "timeout")
-                    return
                 turns = self._parse_turns(res, first, second)
                 if len(turns) >= 2 and isinstance(res, dict):
-                    self._apply_llm_conversation_effects(conv, first, second, turns, res, day_idx)
+                    self._apply_llm_conversation_effects(conv, first, second, turns, res, self._day())
                     self._show_llm_turns(conv, turns, now, now - conv.requested_at)
                 else:
                     self._fallback_conversation(conv, "failure")
-
-        def on_drop(reason: str) -> None:
-            with self._lock:
-                self._fallback_conversation(conv, "timeout" if reason == "stale" else "failure")
-
-        def is_stale() -> bool:
-            return (
-                self.conversations.get(conv.conv_id) is not conv
-                or conv.llm_state != "queued"
-                or time.monotonic() - conv.requested_at >= self.conv_timeout_s
-            )
 
         conv.realtime = True
         conv.requested_at = time.monotonic()
         conv.line_s = self.conv_line_s
         conv.llm_state = "queued"
 
-        ok = self.llm.enqueue(
+        ok = self._llm_enqueue(agents=[a, b],
             priority=1,
             job_key=f"conv:{conv.conv_id}",
             job_type="conversation",
@@ -1979,14 +1953,8 @@ class TinyvilleSimulation:
             schema=schema,
             max_tokens=240,
             callback=on_done,
-            stale=is_stale,
-            on_drop=on_drop,
         )
         if not ok:
-            conv.realtime = False
-            conv.llm_state = "none"
-            if self.llm_adaptive:
-                self._refund_budget(1.0)
             return False
         if count:
             self._count_llm_conv(a, b, day_idx)
@@ -2044,8 +2012,6 @@ class TinyvilleSimulation:
                 dist = abs(a.tile[0] - b.tile[0]) + abs(a.tile[1] - b.tile[1])
                 if dist > 6 + 3 * horizon or not (a.path or b.path):
                     continue
-                if not self._llm_conv_allowed(a, b, day_idx):
-                    continue
                 if not self._future_close(a, b, horizon):
                     continue
                 topics = self._news_between(a, b)
@@ -2097,7 +2063,7 @@ class TinyvilleSimulation:
                 if pf.conv_id is not None:
                     conv = self.conversations.get(pf.conv_id)
                     if conv is not None and conv.llm_state == "queued":
-                        if pf.state == "ready" and now - conv.requested_at < self.conv_timeout_s:
+                        if pf.state == "ready" and now - conv.requested_at < float('inf'):
                             self._show_llm_turns(conv, turns, now, now - conv.requested_at)
                         else:
                             self._fallback_conversation(conv, "failure")
@@ -2119,7 +2085,7 @@ class TinyvilleSimulation:
                 return True
             if pf.conv_id is not None:
                 conv = self.conversations.get(pf.conv_id)
-                return conv is None or conv.llm_state != "queued" or time.monotonic() - conv.requested_at >= self.conv_timeout_s
+                return conv is None or conv.llm_state != "queued" or time.monotonic() - conv.requested_at >= float('inf')
             return time.monotonic() - pf.requested_at > self.prefetch_ttl_s
 
         ok = self.llm.enqueue(
@@ -2139,7 +2105,7 @@ class TinyvilleSimulation:
             self.budget_stats["prefetch_started"] += 1
         else:
             self.prefetches.pop(pf.pair, None)
-            self._refund_budget(1.0)
+
 
     def _adopt_prefetch(self, a: Agent, b: Agent, conv: ActiveConversation) -> bool:
         """Use a pre-fetched reply for this conversation if it matches. Returns True if handled."""
@@ -2169,31 +2135,20 @@ class TinyvilleSimulation:
         return True
 
     def _expire_prefetches(self, now: float) -> None:
-        for key, pf in list(self.prefetches.items()):
-            if pf.conv_id is not None:
-                continue
-            age = now - pf.requested_at
-            if pf.state == "failed" or age > self.prefetch_ttl_s or (
-                pf.state == "ready" and now - pf.ready_at > self.prefetch_ttl_s
-            ):
-                self.prefetches.pop(key, None)
-                self.budget_stats["prefetch_wasted"] += 1
+        return
 
     # ------------------------------------------------------------------ daily intents (batched LLM)
     def _maybe_request_intents(self, day_idx: int, mod: int) -> None:
         pending = [
             self.agents[n] for n in self.agent_order
             if self.agents[n].intent_requested_day != day_idx
+            and self.agents[n].plan_day == day_idx
+            and self.agents[n].chat_partner is None
+            and not self.agents[n].wait_jobs
         ]
-        if not pending or not self.llm.check_health():
+        if not pending:
             return
-        if self.agent_count > 12 and self._ticker_thread is not None and day_idx > 0:
-            # Spread midnight planning so it doesn't fill the queue at once.
-            load, slots = self._llm_load()
-            if load >= slots:
-                return
-        # v0.4.1: enqueue at most one batch per tick so 25-agent mornings don't run
-        # 25 uncached ONNX embeddings on a single tick.
+        # At most one batch per tick keeps embeddings from making a long tick.
         self._enqueue_intent_batch(pending[: self.intent_batch], day_idx)
 
     def _enqueue_intent_batch(self, batch: List[Agent], day_idx: int) -> None:
@@ -2211,23 +2166,29 @@ class TinyvilleSimulation:
         valid_sectors = [HOME] + list(PUBLIC_HUBS)
         user = (
             f"Today is {dt.strftime('%A %b %d')}. For each resident in order, choose wake_hour (6-9), "
-            f"a short personal intent (<12 words), optional schedule override (override_hour 0 for none, or 9/11/13/15/17/19, "
+            f"then write intent as a short phrase describing what that resident wants to do today (3 to 12 words), "
+            f"optional schedule override (override_hour 0 for none, or 9/11/13/15/17/19, "
             f"override_sector from {valid_sectors} or 'none', short override_activity), and party_rsvp. "
             f"party_rsvp: only for a resident listed as knowing about the party, weighing their own plans, commitments, "
             f"lifestyle and how they know Isabella; attend, decline, or none if still undecided. Otherwise none. "
-            f"The intent must be a short phrase, never a field name.\n"
+            f"Each intent must start with a verb and describe a specific activity based on that resident's work and current focus, for example 'Finish the mural and meet friends for lunch'.\n"
             + "\n".join(lines)
         )
         names = [ag.name for ag in batch]
         schema = daily_plan_batch_schema(len(batch), valid_sectors)
         self._note_role("daily_intent", "attempted")
 
+        original_agents = list(batch)
+
         def on_done(res: Optional[Dict[str, Any]]) -> None:
-            if not isinstance(res, dict):
-                with self._lock:
-                    self._note_role("daily_intent", "fallbacks")
-                return
             with self._lock:
+                if not isinstance(res, dict):
+                    self._note_role("daily_intent", "fallbacks")
+                    for ag in original_agents:
+                        ag.intent = "read a book from 8:00 am to 12:00 pm"
+                        ag.intent_day = day_idx
+                        ag.apply_wake_hour(8)
+                    return
                 plans = res.get("plans")
                 legacy_intents = res.get("intents")
                 if isinstance(plans, list):
@@ -2281,7 +2242,7 @@ class TinyvilleSimulation:
                     if ag is not None and ag.intent_requested_day == day_idx and ag.intent_day != day_idx:
                         ag.intent_requested_day = -1
 
-        ok = self.llm.enqueue(
+        ok = self._llm_enqueue(agents=list(batch),
             priority=3,
             job_key=f"intent:{day_idx}:{names[0]}",
             job_type="daily_intent",
@@ -2291,44 +2252,37 @@ class TinyvilleSimulation:
             schema=schema,
             max_tokens=40 + 72 * len(batch),
             callback=on_done,
-            stale=lambda: self._day() != day_idx,
-            on_drop=on_drop,
-        )
+                    )
         if ok:
             self.intent_batches += 1
             if self.llm_adaptive:
-                self._refresh_budget()
+
                 self._budget_tokens = max(0.0, self._budget_tokens - 0.5)
             for ag in batch:
                 ag.intent_requested_day = day_idx
 
     def _maybe_request_destinations(self, day_idx: int, mod: int) -> None:
-        if mod < 8 * 60 + 30 or mod > 20 * 60 + 30:
-            return
-        slot = day_idx * 24 + mod // 60  # v0.4.1: one batched destination choice per sim-hour
-        if slot == self._dest_last_slot:
-            return
-        if not self._gpu_has_free_slot() or not self._budget_available():
-            return
-        if not self.llm.check_health():
-            return
         cands: List[Tuple[Agent, int]] = []
         for name in self.agent_order:
             ag = self.agents[name]
-            if ag.asleep or ag.chat_partner is not None:
+            blk = ag.dest_waiting
+            if blk is None or "destination" in ag.wait_jobs.values():
                 continue
-            nxt_idx = -1
-            for i, b in enumerate(ag.daily_plan):
-                if b.start_min > mod and b.activity != "sleeping" and b.source not in ("invite", "llm_dest", "llm_plan"):
-                    nxt_idx = i
-                    break
-            if nxt_idx >= 0 and (day_idx, nxt_idx) not in ag.dest_routed_blocks:
-                cands.append((ag, nxt_idx))
-        if not cands:
-            return
-        self._dest_last_slot = slot
-        batch = cands[: self.intent_batch]
-        self._enqueue_destination_batch(batch, day_idx, slot)
+            # Let this resident finish its daily plan first.
+            if ag.intent_requested_day != ag.plan_day or "daily_intent" in ag.wait_jobs.values():
+                continue
+            idx = next((i for i, b in enumerate(ag.daily_plan) if b is blk), -1)
+            if idx < 0:
+                ag.dest_waiting = None
+                self._apply_block(ag, ag.plan_day, mod, force=True)
+                continue
+            cands.append((ag, idx))
+            if len(cands) >= self.intent_batch:
+                break
+        if cands:
+            slot = day_idx * 24 + mod // 60
+            self._dest_last_slot = slot
+            self._enqueue_destination_batch(cands, day_idx, slot)
 
     def _enqueue_destination_batch(self, batch: List[Tuple[Agent, int]], day_idx: int, slot: int) -> None:
         valid_sectors = [HOME] + list(PUBLIC_HUBS)
@@ -2353,41 +2307,56 @@ class TinyvilleSimulation:
         idx_map = {ag.name: bidx for ag, bidx in batch}
         self._note_role("destination", "attempted")
 
+        blocks = {ag.name: (ag, ag.daily_plan[bidx]) for ag, bidx in batch}
+        generation = self._generation
+
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             with self._lock:
-                if not res or not isinstance(res.get("choices"), list):
-                    self._note_role("destination", "fallbacks")
+                if generation != self._generation:
                     return
-                self._note_role("destination", "completed")
-                for ch in res["choices"]:
-                    if not isinstance(ch, dict):
-                        continue
-                    aname = str(ch.get("agent") or "")
-                    ag = self.agents.get(aname)
-                    bidx = idx_map.get(aname)
-                    if ag is None or bidx is None or ag.plan_day != day_idx or bidx >= len(ag.daily_plan):
-                        continue
-                    blk = ag.daily_plan[bidx]
-                    if blk.source == "invite":
-                        continue
-                    sec_raw = str(ch.get("sector") or "").strip()
-                    if not sec_raw:
-                        continue
-                    sec = ag.home_sector if sec_raw == HOME else self.maze.resolve_sector(sec_raw)
-                    arn_raw = str(ch.get("arena") or "any").strip()
-                    arn = ag.home_arena if sec_raw == HOME else (None if arn_raw == "any" else arn_raw)
-                    act = str(ch.get("activity") or blk.activity).strip()[:70]
-                    blk.sector = sec
-                    blk.arena = arn
-                    blk.activity = act or blk.activity
-                    blk.source = "llm_dest"
-                    ag.dest_routed_blocks.add((day_idx, bidx))
+                failed = not res or not isinstance(res.get("choices"), list)
+                self._note_role("destination", "fallbacks" if failed else "completed")
+                choices = {} if failed else {
+                    str(ch.get("agent")): ch for ch in res["choices"] if isinstance(ch, dict)
+                }
+                for aname, (ag, blk) in blocks.items():
+                    ch = choices.get(aname)
+                    if ch is None:
+                        # Stanford action_sector / action_arena fail-safe: "kitchen".
+                        home_kitchen = next(
+                            (ar for (se, ar) in self.maze.arena_tiles
+                             if se == ag.home_sector and ar.lower() == "kitchen"), None
+                        )
+                        if home_kitchen is not None:
+                            sec, arn = ag.home_sector, home_kitchen
+                        else:
+                            kitchen = next(
+                                ((se, ar) for (se, ar) in self.maze.arena_tiles if ar.lower() == "kitchen"),
+                                (ag.home_sector, "kitchen"),
+                            )
+                            sec, arn = kitchen
+                        blk.sector, blk.arena = sec, arn
+                        blk.source = "fail_safe"
+                    else:
+                        sec_raw = str(ch["sector"]).strip()
+                        sec = ag.home_sector if sec_raw == HOME else self.maze.resolve_sector(sec_raw)
+                        arn_raw = str(ch.get("arena") or "any").strip()
+                        arn = ag.home_arena if sec_raw == HOME else (None if arn_raw == "any" else arn_raw)
+                        act = str(ch.get("activity") or blk.activity).strip()[:70]
+                        blk.sector = sec
+                        blk.arena = arn
+                        blk.activity = act or blk.activity
+                        blk.source = "llm_dest"
+                    if ag.dest_waiting is blk:
+                        ag.dest_waiting = None
+                    for i, b in enumerate(ag.daily_plan):
+                        if b is blk:
+                            ag.dest_routed_blocks.add((day_idx, i))
+                            break
+                    if ag.chat_partner is None:
+                        self._apply_block(ag, ag.plan_day, self._mod(), force=True)
 
-        def on_drop(_reason: str) -> None:
-            with self._lock:
-                self._note_role("destination", "fallbacks")
-
-        ok = self.llm.enqueue(
+        ok = self._llm_enqueue(agents=[ag for ag, _ in batch],
             priority=3,
             job_key=f"dest:{day_idx}:{slot}:{ag_names[0]}",
             job_type="destination",
@@ -2397,41 +2366,20 @@ class TinyvilleSimulation:
             schema=schema,
             max_tokens=30 + 45 * len(batch),
             callback=on_done,
-            stale=lambda: self._day() != day_idx,
-            on_drop=on_drop,
         )
-        if ok:
-            if self.llm_adaptive:
-                self._take_budget()
-        else:
-            self._note_role("destination", "fallbacks")
 
     def _queue_poignancy(self, agent_name: str, node_id: int, text: str) -> None:
-        if len(self._poignancy_buffer) < 24:
-            self._poignancy_buffer.append((agent_name, node_id, text[:110]))
+        self._poignancy_buffer.append((agent_name, node_id, text[:110]))
 
     def _maybe_request_poignancy(self) -> None:
-        if len(self._poignancy_buffer) < 5:
+        if not self._poignancy_buffer or not self.llm.enabled:
             return
-        # v0.4.1: background priority already yields to conversations; requiring a fully
-        # idle GPU starved this role. Run when a slot is free and spare budget remains.
-        if self.llm_poignancy == "auto" and not (self._gpu_has_free_slot() and self._budget_available()):
-            return
-        size = 6
-        if self.agent_count > 12 and self.llm_poignancy == "auto" and self.llm_adaptive:
-            size = 12
-            buffered = len(self._poignancy_buffer)
-            # Collect larger batches, and prefer idle periods unless the buffer fills.
-            if buffered < 12 and 8 * 60 <= self._mod() < 21 * 60:
-                return
-            if not self._gpu_idle() and buffered < 18:
-                return
-        if not self.llm.check_health():
-            return
+        size = 12 if self.agent_count > 12 else 6
         batch = self._poignancy_buffer[:size]
         del self._poignancy_buffer[:size]
-        ids = [nid for _, nid, _ in batch]
-        lines = [f"{nid}: {txt}" for _, nid, txt in batch]
+        # Memory ids are per resident; use batch positions to identify every entry.
+        ids = list(range(1, len(batch) + 1))
+        lines = [f"{i}: {txt}" for i, (_, _, txt) in zip(ids, batch)]
         user = (
             "On the scale of 1 to 10, where 1 is purely mundane (e.g., routine morning greetings) and 10 is "
             "extremely poignant (e.g., a conversation about breaking up, a fight), rate the likely poignancy of "
@@ -2442,27 +2390,20 @@ class TinyvilleSimulation:
 
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             with self._lock:
-                if not res or not isinstance(res.get("scores"), list):
-                    self._note_role("poignancy", "fallbacks")
-                    return
-                self._note_role("poignancy", "completed")
-                by_id = {nid: aname for aname, nid, _ in batch}
-                for item in res["scores"]:
-                    if not isinstance(item, dict):
-                        continue
-                    nid = item.get("id")
-                    sc = item.get("score")
-                    aname = by_id.get(nid)
-                    if aname and isinstance(sc, int):
-                        ag = self.agents.get(aname)
-                        if ag:
-                            ag.memory.update_importance(nid, sc)
+                valid = bool(res) and isinstance(res.get("scores"), list)
+                self._note_role("poignancy", "completed" if valid else "fallbacks")
+                scores = {item.get("id"): item.get("score") for item in res["scores"]
+                          if isinstance(item, dict)} if valid else {}
+                for i, (aname, nid, _) in zip(ids, batch):
+                    sc = scores.get(i)
+                    if not isinstance(sc, int):
+                        sc = 4  # Stanford event/chat/thought poignancy fail-safe.
+                    ag = self.agents.get(aname)
+                    if ag:
+                        ag.memory.update_importance(nid, sc)
 
-        def on_drop(_reason: str) -> None:
-            with self._lock:
-                self._note_role("poignancy", "fallbacks")
-
-        ok = self.llm.enqueue(
+        ok = self._llm_enqueue(
+            agents=[self.agents[n] for n in dict.fromkeys(x[0] for x in batch) if n in self.agents],
             priority=4,
             job_key=f"poig:{ids[0]}:{ids[-1]}",
             job_type="poignancy",
@@ -2472,13 +2413,9 @@ class TinyvilleSimulation:
             schema=schema,
             max_tokens=20 + 20 * len(batch),
             callback=on_done,
-            on_drop=on_drop,
         )
-        if ok:
-            if self.llm_adaptive:
-                self._take_budget(0.5)
-        else:
-            self._note_role("poignancy", "fallbacks")
+        if not ok:
+            self._poignancy_buffer[0:0] = batch
 
     def _maybe_resolve_rsvps(self, day_idx: int, mod: int) -> None:
         """Batch undecided ('maybe') party RSVPs into one neutral LLM decision.
@@ -2487,24 +2424,25 @@ class TinyvilleSimulation:
         with Isabella. On Day 1 they may remain 'maybe'; on Day 2 before the party
         (by 16:30) they resolve to 'attend' or 'decline'.
         """
-        if day_idx > PARTY_DAY or (day_idx == PARTY_DAY and mod >= PARTY_START - 20):
-            return
-        if mod < 9 * 60 or mod > 21 * 60:
-            return
-        final_check = day_idx == PARTY_DAY and mod >= 15 * 60
-        if not (self.llm.check_health() and (
-            (self._gpu_has_free_slot() and self._budget_available())
-            or (final_check and self.llm.queue_depth() < 2)
-        )):
+        if day_idx > PARTY_DAY or (day_idx == PARTY_DAY and mod >= PARTY_END):
             return
         allow_maybe = day_idx < PARTY_DAY or mod < 12 * 60
-        phase = 0 if allow_maybe else 1
+        final_check = day_idx == PARTY_DAY and mod >= 15 * 60
+        phase = 2 if final_check else (1 if not allow_maybe else 0)
         cands = [
             self.agents[n] for n in self.agent_order
             if self.agents[n].knows_party
             and self.agents[n].name != "Isabella Rodriguez"
-            and self.agents[n].party_rsvp == "maybe"
-            and self.agents[n].rsvp_requested_day < day_idx * 2 + phase
+            and not self.agents[n].asleep
+            and not self.agents[n].rsvp_failsafe
+            and "rsvp" not in self.agents[n].wait_jobs.values()
+            and (
+                self.agents[n].party_rsvp == "none"
+                or (
+                    self.agents[n].party_rsvp == "maybe"
+                    and self.agents[n].rsvp_requested_day < day_idx * 3 + phase
+                )
+            )
         ]
         if not cands:
             return
@@ -2538,8 +2476,13 @@ class TinyvilleSimulation:
         def on_done(res: Optional[Dict[str, Any]]) -> None:
             with self._lock:
                 if not res or not isinstance(res.get("decisions"), list):
+                    # Stanford has no separate RSVP prompt. decide_to_react fails safe to
+                    # "keep" the current action; new_decomp_schedule keeps the remaining plan.
                     self._note_role("rsvp", "fallbacks")
-                    retry_pending()
+                    for n in names:
+                        ag = self.agents.get(n)
+                        if ag is not None:
+                            ag.rsvp_failsafe = True
                     return
                 self._note_role("rsvp", "completed")
                 for item in res["decisions"]:
@@ -2558,6 +2501,8 @@ class TinyvilleSimulation:
                             f"{ag.name} decided to attend Isabella's Valentine's Day party ({reason or 'free at 5pm'}).",
                             kind="thought", sim_min=self.sim_min, importance=6,
                         )
+                    elif ans == "maybe":
+                        ag.party_rsvp = "maybe"
                     elif ans == "decline":
                         ag.party_rsvp = "decline"
                         ag.remove_party_from_plan()
@@ -2566,23 +2511,10 @@ class TinyvilleSimulation:
                             kind="thought", sim_min=self.sim_min, importance=5,
                         )
 
-        def retry_pending() -> None:
-            for n in names:
-                ag = self.agents.get(n)
-                if ag is not None and ag.party_rsvp == "maybe" and (not allow_maybe or day_idx == PARTY_DAY):
-                    # Late failures retry in the final afternoon window.
-                    if final_check or not allow_maybe:
-                        ag.rsvp_requested_day = day_idx * 2 + phase - 1
-
-        def on_drop(_reason: str) -> None:
-            with self._lock:
-                self._note_role("rsvp", "fallbacks")
-                retry_pending()
-
         previous = {ag.name: ag.rsvp_requested_day for ag in batch}
         for ag in batch:
-            ag.rsvp_requested_day = day_idx * 2 + phase
-        ok = self.llm.enqueue(
+            ag.rsvp_requested_day = day_idx * 3 + phase
+        ok = self._llm_enqueue(agents=list(batch),
             priority=1 if final_check else 3,
             job_key=f"rsvp:{day_idx}:{phase}:{names[0]}",
             job_type="rsvp",
@@ -2592,62 +2524,43 @@ class TinyvilleSimulation:
             schema=schema,
             max_tokens=40 + 36 * len(batch),
             callback=on_done,
-            stale=lambda: self._day() > PARTY_DAY,
-            on_drop=on_drop,
         )
-        if ok:
-            if self.llm_adaptive:
-                self._take_budget(0.5)
-        else:
+        if not ok:
             for ag in batch:
                 ag.rsvp_requested_day = previous[ag.name]
-            self._note_role("rsvp", "fallbacks")
 
     def _maybe_midday_reflection(self, day_idx: int, mod: int) -> None:
-        if mod < 11 * 60 or mod >= 21 * 60 or self.llm_reflections in ("0", "off", "false", "no"):
-            return
-        if not (self._gpu_idle() and self._budget_available()):
+        if not self.llm.enabled:
             return
         for name in self.agent_order:
             ag = self.agents[name]
-            if ag.midday_reflected_day == day_idx:
-                continue
-            if ag.memory.should_reflect(150):
+            if ag.memory.should_reflect(150) and ag.memory.nodes:
+                state = self.__dict__.get("_reflection_work")
+                queued = [x[0] for x in self.__dict__.get("_midday_reflection_jobs", [])]
+                if state is not None:
+                    queued += [x[0] for x in state["backlog"]]
+                if any(x is ag for x in queued) or "reflection" in ag.wait_jobs.values():
+                    continue
                 ag.midday_reflected_day = day_idx
                 ag.memory.reset_importance_accumulator()
-                snap = self._reflection_snapshot(ag, day_idx)
-                if snap is not None:
-                    if self._ticker_thread is not None and not self._stop:
-                        # Embedding-heavy keyword extraction must not run on the tick
-                        # (it caused ~140 ms ticks on the Jetson).
-                        self.__dict__.setdefault("_midday_reflection_jobs", []).append((ag, day_idx))
-                    else:
-                        self._apply_reflection(ag, day_idx, self._compute_reflection(snap))
-                break
+                self.__dict__.setdefault("_midday_reflection_jobs", []).append((ag, day_idx))
 
     # ------------------------------------------------------------------ reflection (code)
     def _drain_reflections(self, day_idx: int) -> None:
         pending = self.__dict__.setdefault("_pending_reflections", [])
-        if not pending:
-            return
-        pending[:] = [p for p in pending if p[1] == day_idx and self.agents.get(p[0].name) is p[0]]
+        pending[:] = [x for x in pending if self.agents.get(x[0].name) is x[0]]
         if not pending or not self.llm.enabled:
-            return
-        if not self._gpu_idle() or not self._budget_available():
-            return
-        if any(c.realtime and c.llm_state == "queued" for c in self.conversations.values()):
-            return
-        if not self.llm.check_health():
             return
         ag, day, bits = pending[0]
         if self._enqueue_reflection(ag, day, bits):
             pending.pop(0)
-            self._take_budget(0.5)
             self.budget_stats["reflect_llm"] += 1
 
     def _reflection_snapshot(self, ag: Agent, day_idx: int) -> Optional[Dict[str, Any]]:
         today = [n for n in ag.memory.nodes if n.created_min > self.sim_min - 16 * 60 and n.kind != "thought"]
-        if len(today) < 2:
+        if len(today) < 2 and self.llm.enabled:
+            today = [n for n in ag.memory.nodes if n.kind != "thought"][-4:] or list(ag.memory.nodes[-2:])
+        if not today or (len(today) < 2 and not self.llm.enabled):
             return None
         return {
             "today": today,
@@ -2685,9 +2598,9 @@ class TinyvilleSimulation:
                 result = None
             results.put((ag, day_idx, result))
 
-    def _nightly_reflection_tick(self, day_idx: int, mod: int) -> None:
+    def _nightly_reflection_tick(self, day_idx: int, mod: int, evening_enqueue: bool = True) -> None:
         state = self.__dict__.get("_reflection_work")
-        evening = mod >= 21 * 60 + 30
+        evening = evening_enqueue and mod >= 21 * 60 + 30
         if state is None:
             if not evening and not self.__dict__.get("_midday_reflection_jobs"):
                 return
@@ -2714,7 +2627,10 @@ class TinyvilleSimulation:
             pass
         else:
             state["inflight"] = False
-            if result is not None and self.agents.get(ag.name) is ag:
+            if self.agents.get(ag.name) is ag:
+                if result is None:
+                    bits = [n.description for n in ag.memory.nodes[-2:]]
+                    result = {"insight": "", "bits": bits}
                 self._apply_reflection(ag, day, result)
 
         if state["inflight"] or not state["backlog"]:
@@ -2753,47 +2669,37 @@ class TinyvilleSimulation:
             self._apply_reflection(ag, day_idx, self._compute_reflection(snap))
 
     def _apply_reflection(self, ag: Agent, day_idx: int, result: Dict[str, Any]) -> None:
-        insight = result["insight"]
         bits = result["bits"]
-        ag.memory.add(insight, "thought", self.sim_min, importance=6)
-        ag.memory.reset_importance_accumulator()
-        self._log_feed("thought", f"{ag.first_name} reflected on the day.", [ag.name])
-        if self.llm_reflections in ("0", "off", "false", "no") or not self.llm.enabled:
+        if not self.llm.enabled:
+            # Explicit LLM-disabled mode only.
+            ag.memory.add(result["insight"], "thought", self.sim_min, importance=6)
+            ag.memory.reset_importance_accumulator()
+            self._log_feed("thought", f"{ag.first_name} reflected on the day.", [ag.name])
             return
-        if self.llm_reflections == "auto":
-            # Only spend GPU time on nightly reflections while it is otherwise idle and
-            # the adaptive budget has room; conversations keep priority.
-            if self.llm_adaptive:
-                pending = self.__dict__.setdefault("_pending_reflections", [])
-                if len(pending) < len(self.agent_order):
-                    pending.append((ag, day_idx, bits))
-                self._drain_reflections(self._day())
-            return
-        if self.llm.check_health():
-            if self._enqueue_reflection(ag, day_idx, bits):
-                self.budget_stats["reflect_llm"] += 1
+        self.__dict__.setdefault("_pending_reflections", []).append((ag, day_idx, bits))
+        self._drain_reflections(day_idx)
 
-    def _enqueue_reflection(self, ag: Agent, day_idx: int, bits: List[str]) -> None:
+    def _enqueue_reflection(self, ag: Agent, day_idx: int, bits: List[str]) -> bool:
         user = (
             f"{ag.name} ({ag.role}) reflects on the day. Key moments: {'; '.join(b[:90] for b in bits)}.\n"
             f"Write one short first-person insight under 20 words."
         )
-
         self._note_role("reflection", "attempted")
 
         def on_done(res: Optional[Dict[str, Any]]) -> None:
-            if res and res.get("insight"):
-                insight = str(res["insight"]).strip()[:180]
-                self.embedder.embed(insight.strip())
-                with self._lock:
-                    self._note_role("reflection", "completed")
-                    if self.agents.get(ag.name) is ag:
-                        ag.memory.add(insight, "thought", self.sim_min, importance=7)
-            else:
-                with self._lock:
-                    self._note_role("reflection", "fallbacks")
+            valid = bool(res and isinstance(res.get("insight"), str) and res["insight"].strip())
+            # Stanford insight_and_guidance fail-safe.
+            insight = str(res["insight"]).strip()[:180] if valid else "I am hungry"
+            self.embedder.embed(insight.strip())
+            with self._lock:
+                self._note_role("reflection", "completed" if valid else "fallbacks")
+                if self.agents.get(ag.name) is ag:
+                    ag.memory.add(insight, "thought", self.sim_min)
+                    ag.memory.reset_importance_accumulator()
+                    self._log_feed("thought", f"{ag.first_name} reflected on the day.", [ag.name])
 
-        return bool(self.llm.enqueue(
+        return bool(self._llm_enqueue(
+            agents=[ag],
             priority=4,
             job_key=f"reflect:{ag.name}:{day_idx}",
             job_type="reflection",
@@ -2803,7 +2709,6 @@ class TinyvilleSimulation:
             schema=REFLECTION_SCHEMA,
             max_tokens=60,
             callback=on_done,
-            stale=lambda: self._day() != day_idx or self.agents.get(ag.name) is not ag,
         ))
 
     # ------------------------------------------------------------------ player actions
@@ -2820,7 +2725,9 @@ class TinyvilleSimulation:
             if "valentine" in low and "party" in low and not ag.knows_party:
                 ag.knows_party = True
                 ag.party_invited_by = "whisper"
-                if "skip" not in low and "decline" not in low and "not go" not in low:
+                if self.llm.enabled:
+                    ag.party_rsvp = "none"
+                elif "skip" not in low and "decline" not in low and "not go" not in low:
                     ag.party_rsvp = "attend"
                     ag.ensure_party_in_plan(self._day())
                 else:
@@ -2853,7 +2760,11 @@ class TinyvilleSimulation:
         res = None
         if self.llm.enabled:
             # Player questions are top priority: synchronous, never queued behind sim jobs.
-            res = self.llm.call_sync("interview", SYSTEM_PREFIX, user, "interview", INTERVIEW_SCHEMA, max_tokens=90)
+            retry = getattr(self.llm, "call_sync_with_retries", None)
+            if callable(retry):
+                res = retry("interview", user, INTERVIEW_SCHEMA, 90)
+            else:
+                res = self.llm.call_sync("interview", SYSTEM_PREFIX, user, "interview", INTERVIEW_SCHEMA, max_tokens=90)
         with self._lock:
             self._note_role("interview", "attempted")
             if res and res.get("reply"):
@@ -2862,6 +2773,9 @@ class TinyvilleSimulation:
                 self._note_role("interview", "fallbacks")
         if res and res.get("reply"):
             return {"ok": True, "agent": agent_name, "reply": str(res["reply"]).strip(), "source": "llm"}
+        if self.llm.enabled:
+            # Stanford agent_chat fail-safe.
+            return {"ok": True, "agent": agent_name, "reply": "...", "source": "fail_safe"}
         fallback = f"I'm {act} at {sec}."
         if mems:
             fallback += " " + mems[0].description
@@ -2892,17 +2806,32 @@ class TinyvilleSimulation:
         calls = s.get("calls_by_type", {})
         lats = s.get("avg_latency_by_type_s", {})
         out: Dict[str, Dict[str, Any]] = {}
-        for role, st in self.role_stats.items():
+        roles = list(self.role_stats)
+        if "rsvp" not in roles:
+            roles.append("rsvp")
+        for role in roles:
+            st = self.role_stats.get(role, {})
             c = int(calls.get(role, 0))
             fb = int(st.get("fallbacks", 0))
-            denom = c + fb
+            completed = int(st.get("completed", 0))
+            denom = completed + fb
             out[role] = {
                 "calls": c,
                 "avg_latency_s": lats.get(role, 0.0),
+                "completed": completed,
                 "fallbacks": fb,
                 "fallback_rate": round(fb / denom, 3) if denom else 0.0,
             }
         return out
+
+    def fallback_metrics(self) -> Dict[str, Any]:
+        fb = sum(int(st.get("fallbacks", 0)) for r, st in self.role_stats.items() if r != "interview")
+        done = sum(int(st.get("completed", 0)) for r, st in self.role_stats.items() if r != "interview")
+        return {
+            "fallback_rate": round(fb / (done + fb), 3) if done + fb else 0.0,
+            "fail_safe_fallbacks": fb,
+            "fallback_kind": "stanford_fail_safe_after_retries",
+        }
 
     def plan_metrics(self) -> Dict[str, Any]:
         day_idx = self._day()
@@ -2912,7 +2841,7 @@ class TinyvilleSimulation:
         mism = 0
         for k in self.agent_order:
             ag = self.agents[k]
-            if ag.chat_partner or ag.path or ag.block is None:
+            if ag.chat_partner or ag.path or ag.block is None or self._agent_waiting(ag):
                 continue
             if ag.current_sector and ag.current_sector != ag.block.sector:
                 mism += 1
@@ -2944,6 +2873,8 @@ class TinyvilleSimulation:
             "max_tick_ms": round(1000.0 * self._tick_max_s, 2),
             "ticks": self._tick_count,
             "process_cpu_pct": round(self._cpu_pct, 1),
+            "max_loop_ms": round(1000.0 * getattr(self, "_loop_max_s", 0.0), 2),
+            "effective_speed": round(self.effective_speed(), 3),
         }
 
     def llm_metrics(self) -> Dict[str, Any]:
@@ -2955,6 +2886,7 @@ class TinyvilleSimulation:
         s["legacy_diffusion"] = self.legacy_diffusion
         s.update(self.llm_conversation_metrics())
         s.update(self.plan_metrics())
+        s.update(self.fallback_metrics())
         return s
 
     def snapshot(self) -> Dict[str, Any]:
@@ -2975,6 +2907,7 @@ class TinyvilleSimulation:
                     "sector": ag.current_sector,
                     "activity": ag.current_activity,
                     "emoji": ag.current_emoji,
+                    "waiting_for_llm": self._agent_waiting(ag),
                     "chatting_with": ag.chat_partner,
                     "speech": cur_turn["text"] if (cur_turn and cur_turn.get("speaker") == ag.name) else "",
                     "attending_party": ag.knows_party,
@@ -2986,6 +2919,7 @@ class TinyvilleSimulation:
                 "hour": dt.hour + dt.minute / 60.0,
                 "paused": self.paused,
                 "speed": self.speed,
+                "effective_speed": round(self.effective_speed(), 3),
                 "agent_count": self.agent_count,
                 "agents": agents_out,
                 "conversations": [c.to_dict(self.sim_min) for c in self.conversations.values()],

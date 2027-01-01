@@ -2,20 +2,13 @@
 
 [Back to README](../README.md)
 
-## Current LLM budget
+## Current LLM scheduling
 
-Capacity per sim-hour = parallel slots ÷ recent latency per conversation call × 60 ÷ simulation speed. The target is `LLM_BUDGET_FRACTION` (default 0.80 for more than 12 residents, 0.45 otherwise) of that capacity. A token bucket admits conversations, pre-fetches and nightly reflections; daily-intent calls on the same GPU also consume budget. With 25 residents, one conversation may wait when both slots are busy, if the model is answering quickly enough; otherwise residents use template dialogue when there is no room.
+Every LLM request is queued. Residents wait without moving until their result arrives. No decision is skipped and no prepared dialogue is used because of load.
 
-With the Jetson's v0.2 measurement of 2.2 s per call and 2 slots:
+The simulation clock runs at the requested speed when no LLM work is pending and slows as pending work grows. It holds when every awake resident is waiting, before midnight while work remains, or when pending jobs reach three times SIM_LLM_BACKLOG_MAX (default 4). After a large backlog, it resumes once pending jobs are back to SIM_LLM_BACKLOG_MAX.
 
-| Speed | Capacity (calls per sim-hour) | Target at 45% |
-| --- | --- | --- |
-| 2× (default) | ~27 | ~12 |
-| 5× | ~11 | ~4.9 |
-
-The target is the same for 12 and 25 residents. Twelve residents meet less often, so at 2× they may use less than the target; 25 residents usually come closer to it.
-
-Queue rules: priority is interview > daily intent > news conversation > reflection. The queue holds at most 8 jobs, each type has its own cap, stale jobs are dropped (a chat whose pair walked apart, or an intent for a past day), and per-type rate limits apply. `/health` reports calls by type, dropped counts by reason, queue depth, the share of agents with a fresh plan, template vs LLM conversation counts, LLM conversations shown and discarded, average wait, and the budget target versus actual use.
+/health reports effective_speed, llm_throttle, calls and latency by role, and fallback_rate. The fallback rate counts only Stanford fail-safes used after repeated invalid outputs; see the [changelog](CHANGES.md).
 
 ## Local models
 

@@ -88,7 +88,7 @@ class MemoryNode:
     keywords: Set[str]
     embedding: np.ndarray
     partner: Optional[str] = None
-
+    poignancy_pending: bool = False
     def to_dict(self) -> Dict[str, object]:
         return {
             "id": self.node_id,
@@ -107,6 +107,7 @@ class MemoryStream:
         self.max_nodes = max_nodes
         self.nodes: List[MemoryNode] = []
         self._next_id = 1
+        self.on_unscored = None
         self.importance_accumulator = 0
 
     @staticmethod
@@ -121,10 +122,15 @@ class MemoryStream:
         sim_min: int,
         importance: Optional[int] = None,
         partner: Optional[str] = None,
+        llm_scored: bool = False,
     ) -> MemoryNode:
         desc = description.strip()
         emb = self.embedder.embed(desc)
-        if importance is not None:
+        pending = self.on_unscored is not None and not llm_scored
+        if pending:
+            # No heuristic importance: wait until the LLM scores this memory.
+            imp = 0
+        elif importance is not None:
             imp = max(1, min(10, int(round(importance))))
         else:
             recent = [n.description for n in self.nodes[-6:]]
@@ -145,6 +151,7 @@ class MemoryStream:
             keywords=extract_keywords(desc),
             embedding=emb,
             partner=partner,
+            poignancy_pending=pending,
         )
         self._next_id += 1
         self.nodes.append(node)
@@ -155,13 +162,15 @@ class MemoryStream:
             dropped = 0
             need = len(self.nodes) - self.max_nodes
             for n in self.nodes:
-                if dropped < need and n.importance <= 5 and n.kind != "thought" and not self._story(n):
+                if dropped < need and n.importance <= 5 and n.kind != "thought" and not n.poignancy_pending and not self._story(n):
                     dropped += 1
                     continue
                 keep.append(n)
             if len(keep) > self.max_nodes:
                 keep = keep[-self.max_nodes:]
             self.nodes = keep
+        if pending:
+            self.on_unscored(node)
         return node
 
     def update_importance(self, node_id: int, new_importance: int) -> bool:
@@ -170,6 +179,7 @@ class MemoryStream:
             if n.node_id == node_id:
                 delta = val - n.importance
                 n.importance = val
+                n.poignancy_pending = False
                 self.importance_accumulator = max(0, self.importance_accumulator + delta)
                 return True
         return False

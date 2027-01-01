@@ -1,4 +1,4 @@
-"""Bounded async client for local llama.cpp OpenAI-compatible server.
+"""Async client for local llama.cpp OpenAI-compatible server.
 
 v0.4 adds Oakwood-style grammar-constrained structured outputs (dynamic strict JSON
 schemas with enumerated valid sectors/arenas, plus compact whitespace-free GBNF
@@ -6,13 +6,7 @@ grammars) so choice-type roles (destination choice, decide_to_talk, daily plan
 revisions, RSVP/replan, batched poignancy) run fast and reliably on Qwen3-1.7B.
 
 Design rules:
-  * The simulation loop NEVER blocks on LLM calls (except explicit user interviews).
-  * Queue stays bounded (LLM_QUEUE_MAX, default 8) with strict priorities:
-      0: interview (sync)
-      1: conversation (dialogue + summary + emergent news/RSVP/replan/rel_note)
-      2: decide_to_talk (compact GBNF choice)
-      3: daily_intent / destination (batched constrained plan & destination choice)
-      4: poignancy / reflection (idle background enrichment)
+  * The simulation loop never blocks on LLM calls (except explicit user interviews).
   * Shared system prompt prefix + cache_prompt=True for llama.cpp KV-cache reuse.
   * Robust JSON parsing that strips <think> blocks and markdown fences.
 """
@@ -221,8 +215,8 @@ def daily_plan_batch_schema(n: int, valid_sectors: Sequence[str]) -> Dict[str, A
                 "items": {
                     "type": "object",
                     "properties": {
-                        "intent": {"type": "string", "maxLength": 70},
                         "wake_hour": {"type": "integer", "enum": [6, 7, 8, 9]},
+                        "intent": {"type": "string", "minLength": 8, "maxLength": 70},
                         "override_hour": {"type": "integer", "enum": [0, 9, 11, 13, 15, 17, 19]},
                         "override_sector": {"type": "string", "enum": sector_enum},
                         "override_activity": {"type": "string", "maxLength": 48},
@@ -486,6 +480,89 @@ def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+# Total attempts, including JSON repair, from Stanford's safe_generate_response calls.
+STANFORD_ATTEMPTS = {
+    "conversation": 5,       # create_conversation
+    "decide_to_talk": 5,     # decide_to_talk
+    "destination": 5,        # action_sector / action_arena
+    "poignancy": 3,          # event/chat/thought poignancy
+    "rsvp": 5,               # decide_to_react / new_decomp_schedule
+    "reflection": 5,         # insight_and_guidance
+    "daily_intent": 5,       # daily_plan
+    "interview": 3,          # agent_chat
+}
+
+
+def strict_json(raw: str) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    text = THINK_RE.sub("", raw).strip()
+    m = FENCE_RE.search(text)
+    if m:
+        text = m.group(1).strip()
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def valid_structured(value: Any, schema: Dict[str, Any]) -> bool:
+    """Validate a model response against the role's structured-output schema."""
+    typ = schema.get("type")
+    if typ == "object":
+        if not isinstance(value, dict):
+            return False
+        if any(k not in value for k in schema.get("required", [])):
+            return False
+        return all(valid_structured(value[k], sub) for k, sub in schema.get("properties", {}).items() if k in value)
+    if typ == "array":
+        if not isinstance(value, list):
+            return False
+        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", 10**9):
+            return False
+        return all(valid_structured(v, schema.get("items", {})) for v in value)
+    if typ == "string" and not isinstance(value, str):
+        return False
+    if typ == "boolean" and not isinstance(value, bool):
+        return False
+    if typ == "integer" and (not isinstance(value, int) or isinstance(value, bool)):
+        return False
+    if typ == "number" and (not isinstance(value, (int, float)) or isinstance(value, bool)):
+        return False
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if typ in ("integer", "number"):
+        if value < schema.get("minimum", float("-inf")) or value > schema.get("maximum", float("inf")):
+            return False
+    return True
+
+
+def valid_role_result(job_type: str, res: Any, schema: Dict[str, Any]) -> bool:
+    if not valid_structured(res, schema) or not isinstance(res, dict):
+        return False
+    def nonempty(v):
+        return isinstance(v, str) and bool(v.strip())
+    if job_type == "conversation":
+        if not all(nonempty(t) and any(c.isalnum() for c in t) for t in res["turns"]) or not nonempty(res["summary"]):
+            return False
+    elif job_type == "reflection":
+        return nonempty(res.get("insight"))
+    elif job_type == "interview":
+        return nonempty(res.get("reply"))
+    elif job_type == "daily_intent":
+        for plan in res.get("plans", []):
+            if not nonempty(plan.get("intent")) or plan["intent"].strip() in ("wake_hour", "intent", "party_rsvp", "override_hour", "override_sector", "override_activity"):
+                return False
+    for group, key in (("choices", "agent"), ("decisions", "agent"), ("scores", "id")):
+        if group in res and schema.get("properties", {}).get(group):
+            ids = [x.get(key) for x in res[group]]
+            enum = schema["properties"][group]["items"]["properties"][key].get("enum", [])
+            if len(set(ids)) != len(ids) or set(ids) != set(enum):
+                return False
+    return True
+
+
 @dataclass(order=True)
 class _LLMJob:
     priority: int
@@ -538,22 +615,7 @@ class LocalLLMClient:
         self.workers = workers or int(os.environ.get("LLM_WORKERS", os.environ.get("LLAMA_PARALLEL", "2")))
         self.enabled = enabled and os.environ.get("LLM_DISABLED", "0") != "1"
         self.timeout_s = float(os.environ.get("LLM_TIMEOUT_S", "45"))
-        self.queue_max = int(os.environ.get("LLM_QUEUE_MAX", "8"))
-        self.type_caps: Dict[str, int] = {
-            "conversation": int(os.environ.get("LLM_CAP_CONV", "4")),
-            "decide_to_talk": int(os.environ.get("LLM_CAP_DECIDE", "3")),
-            "daily_intent": int(os.environ.get("LLM_CAP_INTENT", "5")),
-            "destination": int(os.environ.get("LLM_CAP_DEST", "2")),
-            "poignancy": int(os.environ.get("LLM_CAP_POIGNANCY", "1")),
-            "rsvp": int(os.environ.get("LLM_CAP_RSVP", "2")),
-            "reflection": int(os.environ.get("LLM_CAP_REFLECT", "1")),
-        }
-        # Per-type real-time rate limits (calls/minute). 0 disables the limit.
-        self.buckets: Dict[str, _Bucket] = {
-            "conversation": _Bucket(float(os.environ.get("LLM_CONV_PER_MIN", "0")), 3),
-            "reflection": _Bucket(float(os.environ.get("LLM_REFLECT_PER_MIN", "0")), 1),
-        }
-
+        self.queue_max = None  # Backpressure slows the simulation clock instead of dropping work.
         self._lock = threading.Lock()
         self._pq: List[_LLMJob] = []
         self._pending_keys: set = set()
@@ -592,6 +654,11 @@ class LocalLLMClient:
         self.dropped: Dict[str, int] = {"stale": 0, "queue_full": 0, "type_cap": 0, "rate_limit": 0, "duplicate": 0}
         self.max_queue_depth = 0
         self.interview_lock = threading.Semaphore(1)
+        self._outstanding = 0
+        self._local = threading.local()
+        self.retries = 0
+        self.repair_attempts = 0
+        self.fail_safes: Dict[str, int] = {k: 0 for k in STANFORD_ATTEMPTS}
 
         if self.enabled:
             self.check_health(force=True)
@@ -676,6 +743,7 @@ class LocalLLMClient:
                 if is_stale:
                     dropped.append(j)
                     self._drop_locked(j, "stale")
+                    self._outstanding -= 1
                 else:
                     keep.append(j)
             if dropped:
@@ -704,62 +772,48 @@ class LocalLLMClient:
         on_drop: Optional[Callable[[str], None]] = None,
         grammar: Optional[str] = None,
     ) -> bool:
+        """Queue every request. Load never rejects, evicts or replaces a job."""
         if not self.enabled or self._stop:
             return False
-        reason = ""
-        evicted: Optional[_LLMJob] = None
         with self._cond:
             if job_key in self._pending_keys:
-                self.dropped["duplicate"] += 1
-                return False
-            cap = self.type_caps.get(job_type)
-            if cap is not None and sum(1 for j in self._pq if j.job_type == job_type) >= cap:
-                reason = "type_cap"
-            elif len(self._pq) >= self.queue_max:
-                worst = max(self._pq, key=lambda j: (j.priority, j.seq))
-                if worst.priority > priority:
-                    evicted = worst
-                    self._pq.remove(worst)
-                    heapq.heapify(self._pq)
-                    self._drop_locked(worst, "queue_full")
-                else:
-                    reason = "queue_full"
-            if not reason:
-                bucket = self.buckets.get(job_type)
-                if bucket is not None and not bucket.allow():
-                    reason = "rate_limit"
-            if reason:
-                self.dropped[reason] = self.dropped.get(reason, 0) + 1
-            else:
-                self._seq += 1
-                self._pending_keys.add(job_key)
-                heapq.heappush(
-                    self._pq,
-                    _LLMJob(
-                        priority=priority,
-                        seq=self._seq,
-                        job_key=job_key,
-                        job_type=job_type,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        schema_name=schema_name,
-                        schema=schema,
-                        max_tokens=max_tokens,
-                        callback=callback,
-                        stale=stale,
-                        on_drop=on_drop,
-                        enqueued_at=time.monotonic(),
-                        grammar=grammar,
-                    ),
-                )
-                self.max_queue_depth = max(self.max_queue_depth, len(self._pq))
-                self._cond.notify()
-        if evicted is not None and evicted.on_drop:
-            try:
-                evicted.on_drop("queue_full")
-            except Exception:
-                pass
-        return not reason
+                # Keep distinct requests even if a caller reuses a key.
+                job_key = f"{job_key}:{self._seq + 1}"
+            self._seq += 1
+            self._pending_keys.add(job_key)
+            job = _LLMJob(
+                priority=priority,
+                seq=self._seq,
+                job_key=job_key,
+                job_type=job_type,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                schema_name=schema_name,
+                schema=schema,
+                max_tokens=max_tokens,
+                callback=callback,
+                stale=stale,
+                on_drop=on_drop,
+                enqueued_at=time.monotonic(),
+                grammar=grammar,
+            )
+            self._outstanding += 1
+            heapq.heappush(self._pq, job)
+            self.max_queue_depth = max(self.max_queue_depth, len(self._pq))
+            self._cond.notify()
+        return True
+
+    def outstanding(self) -> int:
+        """Queued and running jobs, including callbacks that have not finished."""
+        with self._lock:
+            return self._outstanding
+
+    def cancel_queued(self) -> None:
+        """Cancel work only when the user resets the town."""
+        with self._cond:
+            self._outstanding -= len(self._pq)
+            self._pq.clear()
+            self._pending_keys.clear()
 
     def call_sync(
         self,
@@ -797,7 +851,11 @@ class LocalLLMClient:
     ) -> Optional[Dict[str, Any]]:
         if not self.enabled:
             return None
-        if not self.check_health():
+        deferred = getattr(self._local, "deferred", False)
+        if deferred:
+            self._local.raw = ""
+            self._local.unavailable = False
+        elif not self.check_health():
             return None
         payload: Dict[str, Any] = {
             "model": self.model_name,
@@ -831,7 +889,19 @@ class LocalLLMClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
-        except Exception:
+        except Exception as exc:
+            if deferred:
+                # A missing server is not an invalid model output. Keep waiting for it.
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                if isinstance(reason, TimeoutError):
+                    # Time pressure is not invalid output. The resident keeps waiting.
+                    self._local.unavailable = True
+                elif isinstance(exc, urllib.error.HTTPError) and exc.code in (502, 503, 504):
+                    self._local.unavailable = True
+                elif isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError):
+                    self._local.unavailable = not self.check_health(force=True)
+                elif isinstance(exc, (ConnectionError, OSError)) and not isinstance(exc, urllib.error.HTTPError):
+                    self._local.unavailable = not self.check_health(force=True)
             dt = time.perf_counter() - t0
             with self._lock:
                 self.total_calls += 1
@@ -854,7 +924,13 @@ class LocalLLMClient:
         choices = body.get("choices") or []
         if choices:
             content = ((choices[0].get("message") or {}).get("content")) or ""
-        parsed = parse_json_robust(content)
+        if deferred:
+            self._local.raw = content
+            parsed = strict_json(content)
+            if parsed is not None:
+                PARSE_STATS["strict"] += 1
+        else:
+            parsed = parse_json_robust(content)
         with self._lock:
             self.total_calls += 1
             self.total_latency_s += dt
@@ -870,6 +946,66 @@ class LocalLLMClient:
                 self.failed_calls += 1
         return parsed
 
+    def _generate_with_retries(self, job: _LLMJob) -> Optional[Dict[str, Any]]:
+        limit = STANFORD_ATTEMPTS.get(job.job_type, 5)
+        attempts = 0
+        prompt = job.user_prompt
+        max_tokens = job.max_tokens
+        while attempts < limit and not self._stop:
+            if job.stale is not None:
+                try:
+                    if job.stale():
+                        return None
+                except Exception:
+                    pass
+            self._local.deferred = True
+            self._local.raw = ""
+            self._local.unavailable = False
+            try:
+                call_kw = {"grammar": job.grammar} if job.grammar else {}
+                res = self.call_sync(
+                    job.job_type, job.system_prompt, prompt, job.schema_name,
+                    job.schema, max_tokens, **call_kw,
+                )
+            except Exception:
+                res = None
+            finally:
+                self._local.deferred = False
+            raw = self._local.raw
+            if self._local.unavailable:
+                # Wait for the local server; an outage must not produce invented behaviour.
+                with self._cond:
+                    self._cond.wait(timeout=1.0)
+                continue
+            attempts += 1
+            if valid_role_result(job.job_type, res, job.schema):
+                return res
+            if raw and res is None and attempts < limit:
+                attempts += 1
+                with self._lock:
+                    self.repair_attempts += 1
+                repaired = parse_json_robust(raw)
+                if valid_role_result(job.job_type, repaired, job.schema):
+                    return repaired
+            if attempts < limit:
+                with self._lock:
+                    self.retries += 1
+                prompt = job.user_prompt + "\nReturn one complete JSON object with every required field and valid values."
+                max_tokens = min(1000, max(max_tokens + 32, int(max_tokens * 1.25)))
+        if self._stop:
+            return None
+        with self._lock:
+            self.fail_safes[job.job_type] = self.fail_safes.get(job.job_type, 0) + 1
+        return None
+
+    def call_sync_with_retries(self, job_type: str, user: str, schema: Dict[str, Any], max_tokens: int) -> Optional[Dict[str, Any]]:
+        job = _LLMJob(
+            priority=0, seq=0, job_key="interview", job_type=job_type,
+            system_prompt=SYSTEM_PREFIX, user_prompt=user, schema_name=job_type,
+            schema=schema, max_tokens=max_tokens, callback=lambda res: None,
+        )
+        return self._generate_with_retries(job)
+
     def _worker_loop(self) -> None:
         while True:
             with self._cond:
@@ -879,7 +1015,15 @@ class LocalLLMClient:
                     return
                 if not self._pq or self._interviews_active > 0:
                     continue
-                job = heapq.heappop(self._pq)
+                # Oldest-first within a priority; age long-waiting work so no role starves.
+                now = time.monotonic()
+                old = [j for j in self._pq if now - j.enqueued_at > 60.0]
+                if old:
+                    job = min(old, key=lambda j: j.seq)
+                    self._pq.remove(job)
+                    heapq.heapify(self._pq)
+                else:
+                    job = heapq.heappop(self._pq)
                 self._pending_keys.discard(job.job_key)
                 drop = False
                 if job.stale is not None:
@@ -891,40 +1035,32 @@ class LocalLLMClient:
                         self.dropped["stale"] += 1
                 if not drop:
                     self._running += 1
-            if drop:
-                # Drop callbacks acquire the simulation lock, and the simulation
-                # acquires the queue lock. Call them only after releasing ours.
-                if job.on_drop:
-                    try:
-                        job.on_drop("stale")
-                    except Exception:
-                        pass
-                continue
-            t0 = time.perf_counter()
             try:
-                call_kw = {"grammar": job.grammar} if job.grammar else {}
-                res = self.call_sync(
-                    job.job_type,
-                    job.system_prompt,
-                    job.user_prompt,
-                    job.schema_name,
-                    job.schema,
-                    job.max_tokens,
-                    **call_kw,
-                )
-            except Exception:
-                res = None
-            finally:
-                dt = time.perf_counter() - t0
+                if drop:
+                    # Drop callbacks acquire the simulation lock, and the simulation
+                    # acquires the queue lock. Call them only after releasing ours.
+                    if job.on_drop:
+                        job.on_drop("stale")
+                    continue
+                t0 = time.perf_counter()
+                try:
+                    res = self._generate_with_retries(job)
+                except Exception:
+                    res = None
+                finally:
+                    dt = time.perf_counter() - t0
+                    with self._cond:
+                        self._running -= 1
+                        self._cond.notify_all()
                 if res is not None:
                     self._note_latency(dt, job.job_type)
-                with self._cond:
-                    self._running -= 1
-                    self._cond.notify_all()
-            try:
                 job.callback(res)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"LLM callback failed ({job.job_type}): {exc!r}", flush=True)
+            finally:
+                with self._cond:
+                    self._outstanding -= 1
+                    self._cond.notify_all()
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -961,6 +1097,10 @@ class LocalLLMClient:
                 "dropped": dict(self.dropped),
                 "dropped_total": sum(self.dropped.values()),
                 "parse_stats": dict(PARSE_STATS),
+                "outstanding": self._outstanding,
+                "retries": self.retries,
+                "repair_attempts": self.repair_attempts,
+                "fail_safes": dict(self.fail_safes),
             }
 
 

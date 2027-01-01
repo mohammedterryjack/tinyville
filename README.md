@@ -168,9 +168,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 | `DEFAULT_AGENTS` | `25` | Starting population; `25` for Full Smallville |
 | `DEFAULT_SPEED` | `2` | Simulated minutes per real second |
 | `PORT` | `8093` | Web server port |
-| `LLM_BUDGET_FRACTION` | `0.80` / `0.45` | Target share of measured LLM capacity (0.05–0.9); default 0.80 for more than 12 residents, 0.45 for 12 or fewer |
-| `LLM_CONVERSATIONS` | `1` | Set to `0` to turn off LLM-written conversations |
-| `LLM_REFLECTIONS` | `auto` | `auto`: when the GPU has spare time; `1`: always; `0`: never |
+| `SIM_LLM_BACKLOG_MAX` | `4` | Pending LLM jobs at which the simulation clock slows further; the clock holds at three times this value, or while every awake resident is waiting |
 | `LLM_DISABLED` | `0` | Set to `1` to run without the LLM |
 
 Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
@@ -188,23 +186,10 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 | `LLM_CTX` | `4096` | Main model context size |
 | `LLAMA_THREADS` | `4` | Main model CPU threads |
 | `LLM_INTENT_BATCH` | `5` | Residents per daily-intent call (maximum 6) |
-| `LLM_QUEUE_MAX` | `8` | Maximum queued jobs per model |
-| `LLM_CAP_INTENT`, `LLM_CAP_CONV`, `LLM_CAP_REFLECT` | `5`, `4`, `1` | Maximum queued jobs of each type |
-| `LLM_CONV_PER_MIN`, `LLM_REFLECT_PER_MIN` | `0`, `0` | Optional fixed real-time rate limits; `0` leaves the adaptive budget in control |
-| `LLM_CONV_PER_AGENT_DAY`, `LLM_CONV_PER_PAIR_DAY` | `40`, `6` | Safety caps on daily LLM conversations; with spare budget, a pair may reach twice its cap |
-| `LLM_ADAPTIVE` | `1` | Use the adaptive LLM budget |
-| `LLM_LATENCY_DEFAULT_S` | `2.5` | Latency assumed before the first LLM call finishes |
-| `LLM_PREFETCH` | `1` | Prepare small talk for residents who are about to meet |
-| `LLM_PREFETCH_TTL_S` | `45` | Real seconds before an unused pre-fetched conversation expires |
-| `LLM_CONV_TIMEOUT_S` | `15` | Real seconds a pair waits for an LLM reply before using prepared lines |
 | `LLM_CONV_LINE_S` | `2.5` | Real seconds each LLM conversation line is shown |
 | `CHAT_COOLDOWN_MIN` | `50` | Simulated minutes before the same pair talks again |
-| `LLM_DECIDE_TO_TALK` | `1` | Use compact GBNF LLM calls on salient encounters |
-| `LLM_DESTINATIONS` | `1` | Use batched constrained-enum LLM destination choice at plan boundaries |
-| `LLM_POIGNANCY` | `auto` | Batched LLM poignancy for non-routine memories (`auto`, `1`, `0`) |
 | `SCHEDULE_JITTER_MIN` | `15` | Per-day departure jitter (±minutes) for template fallback schedules |
 | `LEGACY_DIFFUSION` | `0` | Off by default; set to `1` only to compare legacy coin-flip news spreading |
-| `LLM_CAP_DECIDE`, `LLM_CAP_DEST`, `LLM_CAP_POIGNANCY` | `3`, `2`, `1` | Queue caps per new v0.4 job type |
 | `NEWS_SHARE_PROB`, `MAYOR_SHARE_PROB` | `0.06`, `0.02` | Legacy comparison only (inactive unless `LEGACY_DIFFUSION=1`) |
 | `MEMORY_MAX_NODES` | `120` | Memories kept per resident |
 
@@ -214,6 +199,7 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 
 | Version | Highlights |
 | --- | --- |
+| 0.5.0 | Residents wait for LLM decisions and conversations; the simulation clock slows while the model works; only Stanford's fail-safes remain after repeated invalid outputs |
 | 0.4.3 | Stop llama.cpp's host prompt cache from growing until the Jetson container is OOM-killed (--cache-ram 0) |
 | 0.4.2 | Fewer conversation fallbacks with 25 residents: larger budget, one bounded waiting conversation, larger poignancy batches, RSVP retries, and waiting for the model at startup |
 | 0.4.1 | Off-tick midday reflections (3× lower max tick), Oakwood JSON repair, Stanford-adapted neutral prompts with dialogue-grounded flags & batched RSVP resolution, hourly destinations, poignancy gating, weighted budget, and 25-agent default (12 kept as light option) |
