@@ -31,61 +31,27 @@ A small pixel-art town where villagers follow their daily routines, chat, rememb
 
 ## How it works
 
-The GPU writes the personal touches. The CPU keeps the town moving.
+The local language model writes conversations and daily plans, using each resident's retrieved memories. News spreads through those conversations, as in Stanford's original. After talking, residents save a planning thought that they retrieve when planning or revising their day. A resident goes to the party only if their own plan includes it. The CPU handles movement and memory retrieval. Residents wait for the model, and the simulation clock slows while it works. See the [technical details](docs/TECHNICAL.md).
 
-| Task | Handled by | How |
+## Live results (v0.6.0)
+
+Jetson Orin Nano Super, 25 residents, Qwen3-1.7B, from Monday 08:16 to Tuesday 19:01 in simulated time, compared with Stanford ([arXiv 2304.03442](https://arxiv.org/abs/2304.03442)).
+
+| | Stanford | Tinyville v0.6.0 |
 | --- | --- | --- |
-| Conversations & diffusion | GPU LLM (strict JSON) | Retrieves top-3 MiniLM memories per speaker, writes 2 spoken lines + summary memo + relationship note, and detects emergent news & party RSVP/replan |
-| Decide-to-talk | GPU LLM (GBNF grammar) | Compact ~16-token constrained choice on salient encounters (gated by proximity & cooldown) |
-| Daily plans & destinations | GPU LLM (constrained enums) | Morning batches choose wake hour, intent, RSVP and schedule overrides; daytime batches choose next valid sector & arena |
-| Interviews | GPU LLM | Answers your questions using the resident's most relevant memories; takes top priority |
-| Reflections & poignancy | CPU embeddings + GPU LLM | Nightly (21:30) and poignancy-triggered (accumulator ≥ 150) reflections on substantive memories; optional batched LLM poignancy |
-| Fallback small talk | CPU embeddings | MiniLM line bank when the GPU is busy or over budget (never spreads news) |
-| Movement & spatial lookup | CPU code | Cached A* pathfinding, tile picking within arenas, and static emojis |
+| Heard about the party | 13/25 | 22/25 |
+| Heard about the mayoral run | 8/25 | 14/25 |
+| Party | 5 of 12 invited residents attended | Only the host put the party in her plan |
 
-The LLM aims to use about **80% of its measured capacity with 25 residents**, or **45% with 12**. News comes first, then first meetings and close friends, then other small talk. If the model is busy or takes more than 15 seconds, residents use prepared lines instead. Each generated line stays on screen for 2.5 seconds, and the town itself never pauses.
+News spread as in the original, but to more residents. The 1.7B model rarely puts the party in residents' own plans: only Isabella, the host, planned it. Klaus and Tamara happened to be at Hobbs Cafe during the party, Klaus for a long lunch and Tamara for dinner with Carmen.
 
-Compared with the original Stanford version, Tinyville's schedules are more predictable, and fallback small talk repeats more often. See the [technical details](docs/TECHNICAL.md) for a task-by-task comparison.
+> **Francisco Lopez:** "Hi Isabella, I heard the Valentine's party is coming up. Are you hosting it?"
+>
+> **Isabella Rodriguez:** "Yes, I'm hosting the Valentine's party. We need to make sure the cafe is open for dinner and that the guests can come. Let me know if you need anything else."
 
-## Performance
+The slowest tick was 72 ms, with 0 restarts and 0 tick errors. Fail-safes accounted for 0.5%, and the model was called about 58 times per simulated hour.
 
-**v0.4 local fidelity & dynamics benchmark (5 seeds, 2 full sim-days, local deterministic stub LLM — live Jetson v0.4 measurements to follow):**
-
-| Metric (5-seed avg, 2 sim-days) | v0.3.1 legacy (LLM off, coin-flip) | v0.4 emergent (local stub LLM) |
-| --- | ---: | ---: |
-| Unique pairs met (12 / 25 residents) | 58.8% / 59.8% | **78.5% / 79.4%** |
-| Pairs never met (12 / 25 residents) | 41.2% / 40.2% | **21.5% / 20.6%** |
-| Day-2 chats repeating Day-1 pairs (12 / 25) | 89.3% / 76.2% | **64.1% / 60.4%** |
-| Share of encounters at Hobbs Cafe (12 / 25) | 36.1% / 42.7% | **29.0% / 41.1%** |
-| Informed residents attending party (12 / 25) | 100.0% / 100.0% (forced flag) | **60.0% / 51.2%** (RSVP decision) |
-| Unthrottled LLM calls / sim-hr (12 / 25) | 0.0 / 0.0 | **7.1 / 27.2** (adaptive budget caps ≤ 25.2 at 2×) |
-| Average / slowest tick on CPU (12 / 25) | 0.1–0.2 ms / 5.6–11.9 ms | **0.1–0.4 ms / 7.5–22.6 ms** |
-
-*Note: v0.3.1 diffusion numbers were driven by probabilistic coin flips (`NEWS_SHARE_PROB=0.06`, `MAYOR_SHARE_PROB=0.02`), not emergent LLM decisions. In v0.4, template chats never spread news; legacy coin-flip mode is off by default (`LEGACY_DIFFUSION=0`).*
-
-Previous live Jetson Orin Nano baseline (**v0.3.1**, 12 residents at 2× speed, 12 real minutes through nightfall):
-
-| Metric | Result |
-| --- | --- |
-| LLM-written conversations shown | 105 |
-| Discarded conversations / timeouts | 0 / 0 |
-| Average wait for dialogue | ~1.1 s |
-| Average LLM latency | ~1.2 s |
-| Maximum LLM queue | 3 |
-| Activity and location mismatches | 0 |
-| Nightly reflections | 12 |
-| Average simulation tick | ~1.3–2.4 ms |
-| Slowest simulation tick | 53 ms (v0.3: 485 ms at nightfall) |
-| App CPU usage | 0.2–3% |
-
-**Fewer LLM calls.** The v0.2 redesign moved most tasks off the LLM. This benchmark ran 24 simulated hours with an instant stub model and the same seed, counting requests before any were dropped.
-
-| Town | Before (calls / sim-hour) | After v0.2 (calls / sim-hour) | Reduction |
-| --- | ---: | ---: | ---: |
-| 12 residents | 9.71 | 0.33 | **96.6%** |
-| 25 residents | 28.58 | 0.58 | **98.0%** |
-
-Since v0.3, Tinyville uses spare GPU time for additional conversations and reflections, so live runs make more LLM calls than this baseline.
+Qwen3-1.7B is the default. Qwen3-4B is optional with `LLM_MODEL=4b`; in tests it was slower (about 13.8 s vs 5.6 s per call) and no better at planning.
 
 ## Run it
 
@@ -167,6 +133,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 | --- | --- | --- |
 | `DEFAULT_AGENTS` | `25` | Starting population; `25` for Full Smallville |
 | `DEFAULT_SPEED` | `2` | Simulated minutes per real second |
+| `LLM_MODEL` | `1.7b` | `1.7b` for Qwen3-1.7B, or `4b` for Qwen3-4B (Docker image) |
 | `PORT` | `8093` | Web server port |
 | `SIM_LLM_BACKLOG_MAX` | `4` | Pending LLM jobs at which the simulation clock slows further; the clock holds at three times this value, or while every awake resident is waiting |
 | `LLM_DISABLED` | `0` | Set to `1` to run without the LLM |
@@ -188,38 +155,21 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 | `LLM_INTENT_BATCH` | `5` | Residents per daily-intent call (maximum 6) |
 | `LLM_CONV_LINE_S` | `2.5` | Real seconds each LLM conversation line is shown |
 | `CHAT_COOLDOWN_MIN` | `50` | Simulated minutes before the same pair talks again |
-| `SCHEDULE_JITTER_MIN` | `15` | Per-day departure jitter (±minutes) for template fallback schedules |
-| `LEGACY_DIFFUSION` | `0` | Off by default; set to `1` only to compare legacy coin-flip news spreading |
-| `NEWS_SHARE_PROB`, `MAYOR_SHARE_PROB` | `0.06`, `0.02` | Legacy comparison only (inactive unless `LEGACY_DIFFUSION=1`) |
+| `SCHEDULE_JITTER_MIN` | `15` | Per-day departure jitter (±minutes) for default schedules |
 | `MEMORY_MAX_NODES` | `120` | Memories kept per resident |
 
 </details>
 
 ## Changelog
 
-| Version | Highlights |
-| --- | --- |
-| 0.6.0 | Optional Qwen3-4B via `LLM_MODEL=4b` (1.7B stays the default); longer per-call timeout for the 4B |
-| 0.5.2 | Party attendance comes from daily planning and replanning instead of an RSVP call; planning thoughts after conversations; complete-text and echo checks |
-| 0.5.1 | Fixed the midnight crash; ticker survives and reports errors; turn-by-turn dialogue with English and fragment checks; deferred work keeps the LLM queue small |
-| 0.5.0 | Residents wait for LLM decisions and conversations; the simulation clock slows while the model works; only Stanford's fail-safes remain after repeated invalid outputs |
-| 0.4.3 | Stop llama.cpp's host prompt cache from growing until the Jetson container is OOM-killed (--cache-ram 0) |
-| 0.4.2 | Fewer conversation fallbacks with 25 residents: larger budget, one bounded waiting conversation, larger poignancy batches, RSVP retries, and waiting for the model at startup |
-| 0.4.1 | Off-tick midday reflections (3× lower max tick), Oakwood JSON repair, Stanford-adapted neutral prompts with dialogue-grounded flags & batched RSVP resolution, hourly destinations, poignancy gating, weighted budget, and 25-agent default (12 kept as light option) |
-| 0.4 | Faithful LLM roles: memory-grounded chats written to memory, emergent diffusion & RSVP attendance, GBNF decide-to-talk, constrained destination & plan batches, qualitative relationship notes, and unbiased salience |
-| 0.3.1 | Background nightly reflections for smoother nights; cleaner dialogue; removed the spare CPU LLM |
-| 0.3 | Adaptive LLM budget, pre-written conversations and smoother speech bubbles |
-| 0.2 | Most tasks moved off the LLM; default town changed to 12 residents |
-| 0.1 | First fully local version for the Jetson, with a live web UI |
-
-See the [full changelog](docs/CHANGES.md) for details.
+Current version: **v0.6.0**. See the [full changelog](docs/CHANGES.md).
 
 ## Credits
 
 - **Paper:** Joon Sung Park et al., [Generative Agents: Interactive Simulacra of Human Behavior](https://arxiv.org/abs/2304.03442), UIST '23 (arXiv 2304.03442).
 - **Original code:** [joonspk-research/generative_agents](https://github.com/joonspk-research/generative_agents).
 - **Smallville pixel art:** PixyMoon (background), LimeZu (interiors/furniture), ぴぽ / pipohi (characters).
-- **Models:** [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF) and [all-MiniLM-L6-v2](https://huggingface.co/Xenova/all-MiniLM-L6-v2).
+- **Models:** [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF), optional [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF), and [all-MiniLM-L6-v2](https://huggingface.co/Xenova/all-MiniLM-L6-v2).
 
 ## License
 
