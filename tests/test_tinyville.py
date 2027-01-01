@@ -303,7 +303,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.5.2")
+            self.assertEqual(h["version"], "0.6.0")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_throttle"):
                 self.assertIn(key, h)
@@ -796,7 +796,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-                self.assertEqual(h["version"], "0.5.2")
+                self.assertEqual(h["version"], "0.6.0")
                 self.assertIn("roles", h["llm"])
                 for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
                     self.assertIn(role, h["llm"]["roles"])

@@ -199,6 +199,8 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 
 | Version | Highlights |
 | --- | --- |
+| 0.6.0 | Optional Qwen3-4B via `LLM_MODEL=4b` (1.7B stays the default); longer per-call timeout for the 4B |
+| 0.5.2 | Party attendance comes from daily planning and replanning instead of an RSVP call; planning thoughts after conversations; complete-text and echo checks |
 | 0.5.1 | Fixed the midnight crash; ticker survives and reports errors; turn-by-turn dialogue with English and fragment checks; deferred work keeps the LLM queue small |
 | 0.5.0 | Residents wait for LLM decisions and conversations; the simulation clock slows while the model works; only Stanford's fail-safes remain after repeated invalid outputs |
 | 0.4.3 | Stop llama.cpp's host prompt cache from growing until the Jetson container is OOM-killed (--cache-ram 0) |

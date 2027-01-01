@@ -15,4 +15,5 @@ Smallville Pixel-Art Asset Credits (as acknowledged in the original repository):
 
 Models Used:
   * Qwen3-1.7B (Apache-2.0, GGUF Q4_K_M quantization via unsloth/Qwen3-1.7B-GGUF)
+  * Qwen3-4B (Apache-2.0, GGUF Q4_K_M quantization via Qwen/Qwen3-4B-GGUF), optional via LLM_MODEL=4b
   * all-MiniLM-L6-v2 (Apache-2.0, quantized ONNX via Xenova/all-MiniLM-L6-v2)
