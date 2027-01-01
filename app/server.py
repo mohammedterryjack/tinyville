@@ -74,7 +74,7 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
                 "speed": self.sim.speed,
                 "agent_count": self.sim.agent_count,
                 "llm": llm_s,
-                "spread": [{"label": x["label"], "count": x["count"], "total": x["total"]} for x in self.sim.spread_metrics()],
+                "spread": [{k: v for k, v in x.items() if k != "agents"} for x in self.sim.spread_metrics()],
                 "perf": self.sim.perf_metrics(),
                 "memory": self.sim.memory_metrics(),
                 "embedder": self.sim.embedder.backend,

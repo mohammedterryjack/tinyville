@@ -806,6 +806,44 @@ class TestV04FaithfulRoles(unittest.TestCase):
                     self.assertIn(role, h["llm"]["roles"])
                     self.assertIn("fallback_rate", h["llm"]["roles"][role])
                 self.assertFalse(h["llm"]["legacy_diffusion"])
+                self.assertEqual(h["spread"][0]["attending"], sum(a.attending_party for a in sim.agents.values()))
+                self.assertEqual(h["spread"][0]["declined"], 0)
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_v04_stale_drop_callback_does_not_deadlock(self):
+        llm = LocalLLMClient(enabled=True, workers=1)
+        # Hold the worker until the stale job is queued.
+        with llm._cond:
+            llm._interviews_active = 1
+        sim_lock = threading.Lock()
+        dropped = threading.Event()
+        callback_entered = threading.Event()
+
+        def on_drop(_reason):
+            callback_entered.set()
+            with sim_lock:
+                dropped.set()
+
+        try:
+            with sim_lock:
+                ok = llm.enqueue(
+                    priority=2, job_key="stale-test", job_type="decide_to_talk",
+                    system_prompt="", user_prompt="", schema_name="test", schema={},
+                    max_tokens=10, callback=lambda _res: None,
+                    stale=lambda: True, on_drop=on_drop,
+                )
+                self.assertTrue(ok)
+                with llm._cond:
+                    llm._interviews_active = 0
+                    llm._cond.notify_all()
+                self.assertTrue(callback_entered.wait(2.0))
+                # The simulation holds its own lock while inspecting the queue.
+                acquired = llm._lock.acquire(timeout=2.0)
+                if acquired:
+                    llm._lock.release()
+                self.assertTrue(acquired, "drop callback ran while holding the queue lock")
+            self.assertTrue(dropped.wait(2.0))
+        finally:
+            llm.stop()

@@ -651,23 +651,25 @@ class LocalLLMClient:
                     continue
                 job = heapq.heappop(self._pq)
                 self._pending_keys.discard(job.job_key)
+                drop = False
                 if job.stale is not None:
                     try:
-                        if job.stale():
-                            self.dropped["stale"] += 1
-                            stale_drop = True
-                        else:
-                            stale_drop = False
+                        drop = bool(job.stale())
                     except Exception:
-                        stale_drop = False
-                    if stale_drop:
-                        if job.on_drop:
-                            try:
-                                job.on_drop("stale")
-                            except Exception:
-                                pass
-                        continue
-                self._running += 1
+                        drop = False
+                    if drop:
+                        self.dropped["stale"] += 1
+                if not drop:
+                    self._running += 1
+            if drop:
+                # Drop callbacks acquire the simulation lock, and the simulation
+                # acquires the queue lock. Call them only after releasing ours.
+                if job.on_drop:
+                    try:
+                        job.on_drop("stale")
+                    except Exception:
+                        pass
+                continue
             t0 = time.perf_counter()
             try:
                 call_kw = {"grammar": job.grammar} if job.grammar else {}
