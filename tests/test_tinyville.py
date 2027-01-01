@@ -194,7 +194,8 @@ class TestV03AdaptiveBudget(unittest.TestCase):
         self.assertNotIn("error", r, r.get("error"))
         print("v05 " + json.dumps(r, sort_keys=True), flush=True)
         self.assertGreater(r["sim_min"], 1)
-        self.assertGreater(r["calls"]["destination"], 0)
+        # v0.5.2: the morning block comes from the daily plan, so destinations start later.
+        self.assertGreater(r["calls"]["daily_intent"], 0)
         self.assertEqual(r["templates"], 0)
         self.assertEqual(r["fallback"]["fail_safe_fallbacks"], 0)
         self.assertEqual(r["throttle"]["mode"], "wait_for_llm")
@@ -302,7 +303,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.5.1")
+            self.assertEqual(h["version"], "0.5.2")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_throttle"):
                 self.assertIn(key, h)
@@ -454,7 +455,14 @@ class LatencyStub(LocalLLMClient):
             self.calls_by_type[job_type] = self.calls_by_type.get(job_type, 0) + 1
         if job_type == "reflection":
             return {"insight": "Today was a good day in town."}
-        return stub_answer(job_type, schema)
+        res = stub_answer(job_type, schema)
+        if job_type == "conversation" and isinstance(res, dict) and "utterance" in res:
+            # Successive turns differ, as real replies do (echoes are retried).
+            with self._lock:
+                self._stub_turn = getattr(self, "_stub_turn", 0) + 1
+                k = self._stub_turn
+            res["utterance"] = f"I am working on my plans today, part {k}."
+        return res
 
 
 class TestBudgetAndCast(unittest.TestCase):
@@ -598,6 +606,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         self.assertEqual(end_sp["mayoral_election"], init_sp["mayoral_election"])
 
     def test_v04_emergent_diffusion_and_rsvp_decline(self):
+        """v0.5.2: hearing about the party is remembered; attendance is not decided by an RSVP."""
         def handler(jtype, prompt, schema, grammar):
             if jtype == "conversation":
                 return {
@@ -605,7 +614,6 @@ class TestV04FaithfulRoles(unittest.TestCase):
                     "summary": "Isabella invited Maria to the Valentine's party, and Maria politely declined.",
                     "mentions_party": True,
                     "mentions_mayor": False,
-                    "rsvp": "decline",
                     "replan_sector": "stay",
                     "rel_delta": "warmer",
                     "rel_note": "warm invite despite busy schedule",
@@ -621,13 +629,13 @@ class TestV04FaithfulRoles(unittest.TestCase):
         maria = sim.agents["Maria Lopez"]
         sim._start_conversation(isa, maria, day_idx=1, news=[], force_llm=True)
         self.assertTrue(maria.knows_party)
-        self.assertEqual(maria.party_rsvp, "decline")
         self.assertFalse(maria.attending_party)
         self.assertFalse(any(b.source == "invite" for b in maria.daily_plan))
+        self.assertTrue(maria.replan_pending)
+        self.assertTrue(any("Valentine" in m.description for m in maria.memory.nodes))
         sp = {s["id"]: s for s in sim.spread_metrics()}["valentines_party"]
         self.assertEqual(sp["count"], 2)
         self.assertEqual(sp["attending"], 1)
-        self.assertEqual(sp["declined"], 1)
 
     def test_v04_conversation_memory_grounding_and_writeback(self):
         def handler(jtype, prompt, schema, grammar):
@@ -740,7 +748,9 @@ class TestV04FaithfulRoles(unittest.TestCase):
         sim._enqueue_decide_to_talk(isa, maria, day_idx=1)
         self.assertEqual(len(sim.conversations), 1)
         self.assertTrue(maria.knows_party)
-        self.assertTrue(maria.attending_party)
+        # v0.5.2: attending is decided by Maria's own plan, not by the invitation.
+        self.assertFalse(maria.attending_party)
+        self.assertTrue(maria.replan_pending)
 
     def test_v04_relationship_notes_and_valence(self):
         def handler(jtype, prompt, schema, grammar):
@@ -784,7 +794,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-                self.assertEqual(h["version"], "0.5.1")
+                self.assertEqual(h["version"], "0.5.2")
                 self.assertIn("roles", h["llm"])
                 for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
                     self.assertIn(role, h["llm"]["roles"])
@@ -909,33 +919,16 @@ class TestV04FaithfulRoles(unittest.TestCase):
         self.assertFalse(maria.knows_mayor)
 
     def test_v041_batched_rsvp_resolution_attend_and_decline(self):
-        def handler(jtype, prompt, schema, grammar):
-            if jtype == "rsvp":
-                ags = schema["properties"]["decisions"]["items"]["properties"]["agent"]["enum"]
-                return {
-                    "decisions": [
-                        {"agent": n, "reason": "free at 5pm" if i == 0 else "busy studying", "rsvp": "attend" if i == 0 else "decline"}
-                        for i, n in enumerate(ags)
-                    ]
-                }
-            return None
-
-        llm = _SyncStubLLM(handler)
+        """v0.5.2: the separate RSVP call is gone; no rsvp jobs are submitted."""
+        llm = _SyncStubLLM(lambda jtype, prompt, schema, grammar: None)
         emb = LocalEmbedder("/nonexistent-fallback")
         sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
-        sim.llm_adaptive = False
         maria = sim.agents["Maria Lopez"]
-        klaus = sim.agents["Klaus Mueller"]
-        for ag in (maria, klaus):
-            ag.knows_party = True
-            ag.party_rsvp = "maybe"
+        maria.knows_party = True
         sim._maybe_resolve_rsvps(day_idx=1, mod=13 * 60)
-        self.assertEqual(maria.party_rsvp, "attend")
-        self.assertTrue(maria.attending_party)
-        self.assertEqual(klaus.party_rsvp, "decline")
-        self.assertFalse(klaus.attending_party)
-        sp = {s["id"]: s for s in sim.spread_metrics()}["valentines_party"]
-        self.assertEqual(sp["declined"], 1)
+        sim.step_one_minute()
+        self.assertFalse(any(x["job_type"] == "rsvp" for x in llm.seen))
+        self.assertFalse(maria.attending_party)
 
     def test_v041_midday_reflection_off_tick_and_hourly_destinations(self):
         llm = LocalLLMClient(enabled=False)
@@ -983,26 +976,20 @@ class TestV04FaithfulRoles(unittest.TestCase):
             llm.stop()
 
     def test_v05_rsvp_fail_safe_keeps_schedule(self):
-        attempts = []
-
-        def handler(jtype, prompt, schema, grammar):
-            if jtype == "rsvp":
-                attempts.append(prompt)
-            return None
-
-        llm = _SyncStubLLM(handler)
+        """v0.5.2: a failed replan keeps the resident's current schedule (Stanford new_decomp_schedule)."""
+        llm = _SyncStubLLM(lambda jtype, prompt, schema, grammar: None)
         sim = TinyvilleSimulation(DATA_DIR, agent_count=25, llm_client=llm,
                                   embedder=LocalEmbedder("/nonexistent-fallback"), seed=42)
         maria = sim.agents["Maria Lopez"]
         maria.knows_party = True
-        maria.party_rsvp = "maybe"
+        maria.plan_day = 0
+        maria.daily_plan = maria.build_schedule(0, sim.maze)
+        maria.intent_requested_day = 0
+        maria.replan_pending = True
         before = list(maria.daily_plan)
-        sim._maybe_resolve_rsvps(1, 13 * 60)
-        self.assertEqual(maria.party_rsvp, "maybe")
+        sim._maybe_request_replans(0, sim._mod())
         self.assertEqual(maria.daily_plan, before)
-        sim._maybe_resolve_rsvps(1, 14 * 60)
-        self.assertEqual(len(attempts), 1)
-        self.assertEqual(sim.role_metrics()["rsvp"]["fallbacks"], 1)
+        self.assertEqual(sim.role_metrics()["replan"]["fallbacks"], 1)
 
     def test_v05_all_unscored_memories_wait_for_llm_poignancy(self):
         def handler(jtype, prompt, schema, grammar):

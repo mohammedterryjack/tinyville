@@ -129,21 +129,14 @@ class TestV05StanfordRetries(unittest.TestCase):
         self.assertEqual(sim.fallback_metrics()["fallback_rate"], round(fb / (done + fb), 3))
 
     def test_rsvp_maybe_is_recorded_and_not_repeated(self):
-        def handler(role, prompt, schema, grammar):
-            if role == "rsvp":
-                names = schema["properties"]["decisions"]["items"]["properties"]["agent"]["enum"]
-                return {"decisions": [{"agent": n, "reason": "not sure", "rsvp": "maybe"} for n in names]}
-            return stub_answer(role, schema)
-
-        sim, llm = self.sim(handler)
+        """v0.5.2: a whisper about the party is remembered and schedules a replan, not an RSVP."""
+        sim, llm = self.sim(lambda role, prompt, schema, grammar: stub_answer(role, schema))
         maria = sim.agents["Maria Lopez"]
-        maria.asleep = False
         sim.whisper("Maria Lopez", "Come to the Valentine's Day party!")
-        self.assertEqual(maria.party_rsvp, "none")
-        sim._maybe_resolve_rsvps(0, 10 * 60)
-        self.assertEqual(maria.party_rsvp, "maybe")
-        sim._maybe_resolve_rsvps(0, 10 * 60 + 1)
-        self.assertEqual(sum(1 for x in llm.seen if x["job_type"] == "rsvp"), 1)
+        self.assertTrue(maria.knows_party)
+        self.assertTrue(maria.replan_pending)
+        self.assertFalse(maria.attending_party)
+        self.assertFalse(any(x["job_type"] == "rsvp" for x in llm.seen))
 
     def test_two_days_use_only_llm_decisions(self):
         sim, _ = self.sim(lambda role, prompt, schema, grammar: stub_answer(role, schema))
@@ -156,7 +149,7 @@ class TestV05StanfordRetries(unittest.TestCase):
         self.assertEqual(sim._day(), 1)
         self.assertEqual(sim.conv_counts["template_smalltalk"] + sim.conv_counts["template_news"], 0)
         self.assertEqual(sim.fallback_metrics()["fail_safe_fallbacks"], 0)
-        for role in ("conversation", "decide_to_talk", "destination", "poignancy", "rsvp", "reflection"):
+        for role in ("conversation", "decide_to_talk", "destination", "poignancy", "reflection"):
             self.assertGreater(sim.role_metrics()[role]["completed"], 0, role)
         self.assertTrue(all(ag.plan_day == 1 or ag.wait_jobs for ag in sim.agents.values()))
 

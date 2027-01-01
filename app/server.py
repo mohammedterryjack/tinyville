@@ -70,7 +70,7 @@ class TinyvilleHandler(BaseHTTPRequestHandler):
                 **conv_metrics,
                 "status": "ok",
                 "app": "tinyville",
-                "version": "0.5.1",
+                "version": "0.5.2",
                 "sim_min": self.sim.sim_min,
                 "day": self.sim._day() + 1,
                 "speed": self.sim.speed,

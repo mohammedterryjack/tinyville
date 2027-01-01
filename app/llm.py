@@ -104,11 +104,11 @@ def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
         "properties": {
             "turns": {
                 "type": "array",
-                "items": {"type": "string", "maxLength": 120},
+                "items": {"type": "string", "maxLength": 220},
                 "minItems": 2,
                 "maxItems": 2,
             },
-            "summary": {"type": "string", "maxLength": 160},
+            "summary": {"type": "string", "maxLength": 240},
             "replan_sector": {"type": "string", "enum": sector_enum},
             "rel_delta": {"type": "string", "enum": ["warmer", "neutral", "cooler"]},
             "rel_note": {"type": "string", "maxLength": 60},
@@ -129,14 +129,14 @@ def utterance_schema(final: bool, valid_sectors: Sequence[str]) -> Dict[str, Any
     """One iterative conversation turn (Stanford iterative_convo). The closing turn
     also carries the conversation summary and social effects."""
     props: Dict[str, Any] = {
-        "utterance": {"type": "string", "maxLength": 140},
+        "utterance": {"type": "string", "maxLength": 220},
         "end": {"type": "boolean"},
     }
     required = ["utterance", "end"]
     if final:
         base = conversation_schema(valid_sectors)
         for key in ("summary", "replan_sector", "rel_delta", "rel_note", "poignancy",
-                    "mentions_party", "mentions_mayor", "rsvp"):
+                    "mentions_party", "mentions_mayor"):
             props[key] = base["properties"][key]
             required.append(key)
     return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
@@ -206,7 +206,7 @@ def destination_batch_schema(
                         "agent": {"type": "string", "enum": list(agents)},
                         "sector": {"type": "string", "enum": sector_enum},
                         "arena": {"type": "string", "enum": arena_enum},
-                        "activity": {"type": "string", "maxLength": 48},
+                        "activity": {"type": "string", "maxLength": 110},
                     },
                     "required": ["agent", "sector", "arena", "activity"],
                     "additionalProperties": False,
@@ -218,10 +218,30 @@ def destination_batch_schema(
     }
 
 
+PLAN_HOURS = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+PLAN_BLOCK_LIMIT = 110
+
+
+def plan_block_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "hour": {"type": "integer", "enum": list(PLAN_HOURS)},
+            "sector": {"type": "string", "enum": list(dict.fromkeys(valid_sectors))},
+            "activity": {"type": "string", "minLength": 3, "maxLength": PLAN_BLOCK_LIMIT},
+        },
+        "required": ["hour", "sector", "activity"],
+        "additionalProperties": False,
+    }
+
+
 def daily_plan_batch_schema(n: int, valid_sectors: Sequence[str]) -> Dict[str, Any]:
-    """Dynamic strict JSON schema for morning daily_intent + wake_hour + schedule override."""
+    """Structured daily plan (Stanford daily_planning_v6 + hourly schedule), as plan blocks.
+
+    Each resident gets a broad-strokes plan for the day: a few blocks with the hour,
+    the place and the activity. Hours the model does not give keep the routine.
+    """
     k = max(1, min(6, n))
-    sector_enum = ["none"] + list(dict.fromkeys(valid_sectors))
     return {
         "type": "object",
         "properties": {
@@ -233,21 +253,37 @@ def daily_plan_batch_schema(n: int, valid_sectors: Sequence[str]) -> Dict[str, A
                     "type": "object",
                     "properties": {
                         "wake_hour": {"type": "integer", "enum": [6, 7, 8, 9]},
-                        "intent": {"type": "string", "minLength": 8, "maxLength": 70},
-                        "override_hour": {"type": "integer", "enum": [0, 9, 11, 13, 15, 17, 19]},
-                        "override_sector": {"type": "string", "enum": sector_enum},
-                        "override_activity": {"type": "string", "maxLength": 48},
-                        "party_rsvp": {"type": "string", "enum": ["none", "attend", "decline"]},
+                        "intent": {"type": "string", "minLength": 8, "maxLength": 120},
+                        "blocks": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 6,
+                            "items": plan_block_schema(valid_sectors),
+                        },
                     },
-                    "required": [
-                        "intent", "wake_hour", "override_hour",
-                        "override_sector", "override_activity", "party_rsvp",
-                    ],
+                    "required": ["wake_hour", "intent", "blocks"],
                     "additionalProperties": False,
                 },
             }
         },
         "required": ["plans"],
+        "additionalProperties": False,
+    }
+
+
+def replan_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
+    """Revised plan for the rest of the day after a conversation (Stanford new_decomp_schedule)."""
+    return {
+        "type": "object",
+        "properties": {
+            "blocks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": plan_block_schema(valid_sectors),
+            }
+        },
+        "required": ["blocks"],
         "additionalProperties": False,
     }
 
@@ -325,7 +361,7 @@ def compact_json_grammar(schema: Dict[str, Any]) -> str:
                         states[k] = name
                     expr = lit("[") + " " + states[0]
             elif typ == "string":
-                limit = min(int(s.get("maxLength", 120)), 160)
+                limit = min(int(s.get("maxLength", 120)), 240)
                 minimum = int(s.get("minLength", 0))
                 expr = lit('"') + " json-char{%d,%d} " % (minimum, limit) + lit('"')
             elif typ == "boolean":
@@ -506,6 +542,7 @@ STANFORD_ATTEMPTS = {
     "rsvp": 5,               # decide_to_react / new_decomp_schedule
     "reflection": 5,         # insight_and_guidance
     "daily_intent": 5,       # daily_plan
+    "replan": 5,             # new_decomp_schedule
     "interview": 3,          # agent_chat
 }
 
@@ -895,7 +932,7 @@ class LocalLLMClient:
             "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        if not grammar and job_type in ("conversation", "daily_intent", "destination", "poignancy", "rsvp") and schema.get("properties"):
+        if not grammar and job_type in ("conversation", "daily_intent", "replan", "destination", "poignancy", "rsvp") and schema.get("properties"):
             grammar = compact_json_grammar(schema)
         if grammar:
             # Custom GBNF only (Oakwood pattern: avoid optional-whitespace schema bloat).
