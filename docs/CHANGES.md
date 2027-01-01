@@ -83,3 +83,11 @@
 - `fallback_rate` in /health counts only these fail-safes divided by completed decisions. Waiting for the model does not increase it.
 - Running without a model still requires explicitly setting `LLM_DISABLED=1`.
 - Local CPU verification with real Qwen3-1.7B and 25 residents: 8 minutes, 114 calls, 0 fail-safes and 0 template conversations. Average tick 0.61 ms, maximum tick 11.77 ms. Effective speed 0.37 simulated minutes per real second overall, 0.46 after the first two minutes (requested 2).
+
+**v0.5.0 to v0.5.1 (midnight fix, resilient ticker, turn-by-turn dialogue)**
+- Fixed the crash at midnight when a resident had no active schedule block before the new day's first activity.
+- Errors in a resident's movement or in the background ticker are logged with a traceback and counted in /health under `sim_errors`. The affected resident is skipped for that tick and the simulation continues.
+- Conversations are generated one utterance at a time, as in Stanford's agent_chat_v2 / iterative_convo, with at most four utterances. Each reply is conditioned on the conversation so far.
+- Invalid or unusable conversation output is retried under the same Stanford attempt limit. Only after those attempts is the "Hi!" / "Hi!" fail-safe used and counted in `llm.fail_safes`.
+- Generated text is constrained to English by the grammar. Other languages, fragments and leaked narration cause a retry. Saved conversation memories are no longer cut at a fixed character limit.
+- New background jobs are deferred, not dropped, while 8 jobs are queued (`LLM_QUEUE_LIMIT`). Ongoing conversations can still queue their next turn. v0.5 had no hard queue cap; the observed peak of 26 occurred before midnight.

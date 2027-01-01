@@ -199,6 +199,7 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 
 | Version | Highlights |
 | --- | --- |
+| 0.5.1 | Fixed the midnight crash; ticker survives and reports errors; turn-by-turn dialogue with English and fragment checks; deferred work keeps the LLM queue small |
 | 0.5.0 | Residents wait for LLM decisions and conversations; the simulation clock slows while the model works; only Stanford's fail-safes remain after repeated invalid outputs |
 | 0.4.3 | Stop llama.cpp's host prompt cache from growing until the Jetson container is OOM-killed (--cache-ram 0) |
 | 0.4.2 | Fewer conversation fallbacks with 25 residents: larger budget, one bounded waiting conversation, larger poignancy batches, RSVP retries, and waiting for the model at startup |
