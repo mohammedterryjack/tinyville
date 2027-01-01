@@ -324,7 +324,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.4.2")
+            self.assertEqual(h["version"], "0.4.3")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_budget"):
                 self.assertIn(key, h)
@@ -802,7 +802,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-                self.assertEqual(h["version"], "0.4.2")
+                self.assertEqual(h["version"], "0.4.3")
                 self.assertIn("roles", h["llm"])
                 for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
                     self.assertIn(role, h["llm"]["roles"])
@@ -970,6 +970,11 @@ class TestV04FaithfulRoles(unittest.TestCase):
         sim._maybe_midday_reflection(day_idx=0, mod=12 * 60)
         self.assertEqual(len(sim.__dict__.get("_midday_reflection_jobs", [])), 1)
         sim._ticker_thread = None
+
+    def test_v043_entrypoint_disables_llama_host_prompt_cache(self):
+        text = (DATA_DIR.parent.parent / "scripts" / "entrypoint.sh").read_text()
+        self.assertIn("--cache-ram ${LLAMA_CACHE_RAM:-0}", text)
+        self.assertEqual(text.count("llama-server -m"), 1)
 
     def test_v042_large_town_has_bounded_conversation_queue(self):
         llm = _SyncStubLLM(lambda *args: None)

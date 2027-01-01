@@ -55,3 +55,9 @@
 - Larger towns batch more poignancy checks, avoid separate talk decisions while conversations are waiting, and spread midnight planning requests.
 - Memory retrieval is vectorized. Failed day-2 RSVP decisions are retried by asking the model again; no attendance is assigned by code.
 - The web server responds immediately at startup, while the simulation waits up to 120 seconds for the local model.
+
+**v0.4.2 to v0.4.3 (bound llama.cpp host memory)**
+- The Jetson container was OOM-killed about every 8-9 minutes. llama-server anonymous memory reached about 5.68 GB under a 6 GiB limit.
+- Newer llama.cpp keeps a host-RAM prompt cache, 8192 MiB by default. The entrypoint now starts llama-server with --cache-ram 0. The per-slot KV cache is unchanged, so the current prompt can still be reused.
+- The entrypoint starts one llama-server and does not launch a second one. Python memories stay capped at 120 per resident, the embedding cache at 2048 entries, and the feed at 60 entries.
+

@@ -25,6 +25,10 @@ if [ "${START_LLAMA:-1}" = "1" ]; then
     EXTRA_ARGS="$EXTRA_ARGS -ctk q8_0 -ctv q8_0"
   fi
   [ -n "${LLAMA_PARALLEL:-2}" ] && EXTRA_ARGS="$EXTRA_ARGS -np ${LLAMA_PARALLEL:-2}"
+  # llama.cpp keeps finished prompts in a host-RAM cache (default 8192 MiB).
+  # That cache grows with every distinct prompt and OOM-killed the 6 GiB Jetson
+  # container. Disable it; slot KV cache still reuses the current prompt.
+  EXTRA_ARGS="$EXTRA_ARGS --cache-ram ${LLAMA_CACHE_RAM:-0}"
   echo "Starting llama-server model=${MODEL_PATH} ctx=${LLM_CTX:-4096} threads=${LLAMA_THREADS:-4} extra=${EXTRA_ARGS}"
   # shellcheck disable=SC2086
   llama-server -m "$MODEL_PATH" --host "${LLAMA_HOST:-127.0.0.1}" --port "$LLAMA_PORT" \

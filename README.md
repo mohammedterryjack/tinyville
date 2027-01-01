@@ -214,6 +214,7 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 
 | Version | Highlights |
 | --- | --- |
+| 0.4.3 | Stop llama.cpp's host prompt cache from growing until the Jetson container is OOM-killed (--cache-ram 0) |
 | 0.4.2 | Fewer conversation fallbacks with 25 residents: larger budget, one bounded waiting conversation, larger poignancy batches, RSVP retries, and waiting for the model at startup |
 | 0.4.1 | Off-tick midday reflections (3× lower max tick), Oakwood JSON repair, Stanford-adapted neutral prompts with dialogue-grounded flags & batched RSVP resolution, hourly destinations, poignancy gating, weighted budget, and 25-agent default (12 kept as light option) |
 | 0.4 | Faithful LLM roles: memory-grounded chats written to memory, emergent diffusion & RSVP attendance, GBNF decide-to-talk, constrained destination & plan batches, qualitative relationship notes, and unbiased salience |
