@@ -2330,6 +2330,8 @@ class TinyvilleSimulation:
                     self._complete_conversation(conv, first, second, list(chat), conv.llm_meta or dict(res))
                     return
                 if not self._enqueue_utterance(conv, a, b):
+                    if self._stop or self.llm._stop:
+                        return  # shutting down: not a model failure
                     self._fallback_conversation(conv, "failure")
 
         return self._llm_enqueue(
