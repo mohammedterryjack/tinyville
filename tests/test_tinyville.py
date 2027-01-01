@@ -612,6 +612,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
                 return {
                     "turns": ["Come to my Valentine's Day party at Hobbs Cafe!", "Thanks Isabella, but I have to study and must decline."],
                     "summary": "Isabella invited Maria to the Valentine's party, and Maria politely declined.",
+                    "planning_thought": "Remember the Valentine's Day party at Hobbs Cafe today at 5pm.",
                     "mentions_party": True,
                     "mentions_mayor": False,
                     "replan_sector": "stay",
@@ -724,6 +725,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
                 return {
                     "turns": ["Hey Maria, come to my Valentine's party!", "Count me in!"],
                     "summary": "Isabella invited Maria to the party and Maria accepted.",
+                    "planning_thought": "Remember the Valentine's party at Hobbs Cafe today at 5pm.",
                     "mentions_party": True,
                     "mentions_mayor": False,
                     "rsvp": "attend",

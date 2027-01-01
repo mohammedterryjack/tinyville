@@ -1607,6 +1607,8 @@ class TinyvilleSimulation:
                 return False
             if placeholder_text(item.get("intent")) or cut_at_limit(item.get("intent"), 120):
                 return False
+            if clean_model_text(item.get("intent")).lower().strip(" .!") in ("wake up", "waking up", "wake up and start the day"):
+                return False
             if "blocks" in item:
                 if not TinyvilleSimulation._blocks_ok(item.get("blocks")):
                     return False
@@ -2132,6 +2134,16 @@ class TinyvilleSimulation:
         rel_note = str(res.get("rel_note") or "").strip()[:90]
         self.relationships.update_from_llm(first.name, second.name, rel_delta=rel_delta, note=rel_note)
 
+        # Stanford reflect(): after a conversation, a planning thought
+        # "For <name>'s planning: ..." is stored as a thought with high poignancy.
+        pt = clean_model_text(res.get("planning_thought"))
+        planning_thoughts: Dict[str, str] = {}
+        if pt and pt.lower().strip(" .!") not in ("none", "nothing", "n/a") and not placeholder_text(pt) and good_text(pt, min_words=3):
+            for person in (first, second):
+                text = f"For {person.name}'s planning: {pt}"
+                person.memory.add(text, kind="thought", sim_min=self.sim_min, importance=8, llm_scored=True)
+                planning_thoughts[person.name] = pt
+
         if self.legacy_diffusion:
             return
 
@@ -2154,12 +2166,8 @@ class TinyvilleSimulation:
             if not listener.knows_party:
                 listener.knows_party = True
                 listener.party_invited_by = teller.name
-            # v0.5.2: hearing about the party is stored in memory (the chat memory above).
+            # v0.5.2: hearing about the party is stored in memory (chat memory and planning thought).
             # Whether to go is decided when the resident plans or revises the day.
-            if day_idx <= PARTY_DAY and self._mod() < PARTY_END:
-                for person in (teller, listener):
-                    if person.name != "Isabella Rodriguez" and person.knows_party:
-                        person.replan_pending = True
 
         if mentions_mayor and (first.knows_mayor or second.knows_mayor):
             conv.kind = "news"
@@ -2174,6 +2182,13 @@ class TinyvilleSimulation:
         replan_sector = str(res.get("replan_sector") or "stay").strip()
         if replan_sector and replan_sector != "stay" and replan_sector in self._valid_replan_sectors():
             second.replan_after_chat(replan_sector, summary, self._mod(), self.maze)
+
+        # A planning thought that mentions an event scheduled for later today leads to
+        # revising the rest of the day (Stanford reaction / replanning).
+        for person in (first, second):
+            pt = planning_thoughts.get(person.name)
+            if pt and person.name != "Isabella Rodriguez" and self._thought_has_event_later_today(pt, day_idx):
+                person.replan_pending = True
 
     CONV_MAX_TURNS = 4  # Stanford agent_chat_v2 allows up to 8 utterances; 4 keeps Jetson compute bounded.
 
@@ -2242,7 +2257,10 @@ class TinyvilleSimulation:
                 "replan_sector ('stay' unless the listener changes plans), rel_delta (warmer/neutral/cooler), "
                 "rel_note (short English phrase), poignancy (1=mundane small talk, 5=notable chat, 8-10=major news or conflict), "
                 "mentions_party (true only if the conversation mentions Isabella's party), "
-                "mentions_mayor (true only if it mentions the mayor or election)."
+                "mentions_mayor (true only if it mentions the mayor or election), "
+                "planning_thought (write down if there is anything from the conversation that the two of them need to "
+                "remember for their planning, in a full sentence, including any date, time and location stated; "
+                "otherwise write 'none')."
             )
         lines.append('Return JSON: {"utterance": "...", "end": true/false}' + (" plus those fields." if final else "."))
         return "\n".join(lines)
@@ -2289,6 +2307,10 @@ class TinyvilleSimulation:
             note = clean_model_text(res.get("rel_note"))
             if note and (not is_english(note) or is_fragment(note, min_words=1)):
                 return False
+            pt = clean_model_text(res.get("planning_thought"))
+            if pt and not placeholder_text(pt) and pt.lower() != "none":
+                if not good_text(pt, min_words=3) or (len(pt.split()) > 4 and pt[-1] not in ".!?"):
+                    return False
         return True
 
     def _legacy_turns_ok(self, res: Any, first: Agent, second: Agent) -> bool:
@@ -2343,7 +2365,7 @@ class TinyvilleSimulation:
             user_prompt=user,
             schema_name="utterance",
             schema=schema,
-            max_tokens=200 if final else 60,
+            max_tokens=280 if final else 60,
             callback=on_done,
             validator=(lambda r: (isinstance(r, dict) and isinstance(r.get("turns"), list) and self._legacy_turns_ok(r, first, second))
                        or self._utterance_ok(r, speaker, listener, final, chat[-1]["text"] if chat else "")),
@@ -2599,7 +2621,14 @@ class TinyvilleSimulation:
                     continue
                 seen.add(m.node_id)
                 out.append(m.description)
-        return out[:5]
+        # Planning thoughts written after conversations ("For X's planning: ...") are
+        # what Stanford's retrieval brings back for the next plan; keep the latest ones.
+        thoughts = [n for n in ag.memory.nodes if n.kind == "thought" and n.description.startswith(f"For {ag.name}'s planning:")]
+        for n in thoughts[-2:]:
+            if n.node_id not in seen:
+                seen.add(n.node_id)
+                out.append(n.description)
+        return out[:7]
 
     def _routine_text(self, ag: Agent) -> str:
         rows = []
@@ -2611,30 +2640,65 @@ class TinyvilleSimulation:
         return "; ".join(rows)
 
     def _plan_prompt(self, batch: List[Agent], day_idx: int) -> str:
-        """Adapted from Stanford daily_planning_v6 (broad-strokes plan with times)."""
+        """Adapted from Stanford daily_planning_v6 (broad-strokes plan with times).
+
+        Identity, lifestyle, the usual routine, and the statements retrieved from
+        memory (including planning thoughts written after conversations).
+        """
         dt = self.current_datetime()
         date_s = dt.strftime("%A %B %d")
+        valid_sectors = [HOME] + list(PUBLIC_HUBS)
         parts = []
         for k, ag in enumerate(batch, 1):
             mems = self._planning_memories(ag, day_idx)
             mem_s = "\n".join(f"- {clip_words(m, 260)}" for m in mems) or "- nothing in particular"
             parts.append(
-                f"Resident {k}: {self._short_bio(ag)}\n"
-                f"In general, {ag.lifestyle}\n"
-                f"{ag.name}'s usual routine: {self._routine_text(ag)}\n"
+                f"Resident {k}:\n"
+                f"Name: {ag.name} (age: {ag.age})\n"
+                f"Innate traits: {ag.innate}\n"
+                f"{ag.learned}\n"
+                f"{ag.currently}\n"
+                f"Lifestyle: {ag.lifestyle}\n"
+                f"{ag.name}'s usual routine: {self._routine_text(ag)}\n\n"
                 f"Statements {ag.first_name} remembers:\n{mem_s}"
             )
         return (
-            f"Today is {date_s}. It is {dt.strftime('%H:%M')}.\n"
-            + "\n\n".join(parts)
-            + "\n\nFor each resident in order, write wake_hour (6-9) and intent, a short phrase describing what "
-            "that resident wants to do today (3 to 12 words). Then write that resident's plan today in broad strokes "
-            "with the time of the day (e.g., have lunch at 12:00 pm, watch TV from 7 to 8 pm) as blocks: hour (7-21), "
-            "sector (where it happens), and activity (a complete phrase). Give 3 to 6 blocks in time order, based on "
-            "the resident's usual routine, lifestyle and the statements remembered. If there is any scheduling "
-            "information in the statements, be as specific as possible (include date, time, and location if stated "
-            "in the statement)."
+            "\n\n".join(parts)
+            + f"\n\nToday is {date_s}. Here is each resident's plan today in broad-strokes (with the time of the day, "
+            "e.g., have lunch at 12:00 pm, watch TV from 7 to 8 pm). If there is any scheduling information in the "
+            "statements, be as specific as possible (include date, time, and location if stated in the statement).\n"
+            "For each resident in order, give wake_hour (6-9), intent (a short phrase describing what the resident "
+            "wants to do today), and 4 to 6 blocks in time order. Each block has hour (7-21), sector (the place where "
+            f"it happens: {valid_sectors}; use @home only when it happens at the resident's own home), and activity "
+            "(a complete phrase)."
         )
+
+    def _thought_has_event_later_today(self, text: str, day_idx: int) -> bool:
+        """True if a planning thought mentions a time-specific event later today."""
+        low = text.lower()
+        mod = self._mod()
+        today_words = ("today", "tonight", "this afternoon", "this evening", "later")
+        tomorrow = "tomorrow" in low
+        day_is_today = any(w in low for w in today_words) or not tomorrow
+        if tomorrow and not any(w in low for w in today_words):
+            return False
+        if day_idx < PARTY_DAY and re.search(r"tuesday|feb(ruary)?\.? 14|valentine", low) and not any(w in low for w in today_words):
+            # The party is on Tuesday; on Monday it is not later today.
+            return False
+        times = []
+        for m in re.finditer(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)", low):
+            h = int(m.group(1)) % 12
+            if m.group(3).startswith("p"):
+                h += 12
+            times.append(h * 60 + int(m.group(2) or 0))
+        for m in re.finditer(r"\b(\d{1,2}):(\d{2})\b(?!\s*(am|pm))", low):
+            times.append(int(m.group(1)) * 60 + int(m.group(2)))
+        if times:
+            return day_is_today and any(t > mod for t in times)
+        # No clock time: an event named for this evening still counts.
+        if any(w in low for w in ("tonight", "this evening", "this afternoon")) and mod < 19 * 60:
+            return True
+        return False
 
     def _record_party_plan(self, ag: Agent, day_idx: int) -> None:
         if day_idx != PARTY_DAY or ag.name == "Isabella Rodriguez":

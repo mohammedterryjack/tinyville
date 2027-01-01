@@ -97,7 +97,7 @@ class TestPlanning(unittest.TestCase):
         sim.sim_min = 1440 - 435
         prompt = sim._plan_prompt([maria], 1)
         self.assertIn("Valentine's Day party", prompt)
-        self.assertIn("broad strokes", prompt)
+        self.assertIn("broad-strokes", prompt)
         self.assertNotIn("rsvp", prompt.lower())
         self.assertNotIn("attend, decline", prompt.lower())
 
@@ -106,6 +106,7 @@ class TestPlanning(unittest.TestCase):
             if role == "conversation":
                 return {"turns": ["I'm having a Valentine's Day party at Hobbs Cafe today at 5pm!", "That sounds fun, Isabella."],
                         "summary": "Isabella told Maria about her Valentine's Day party.",
+                        "planning_thought": "Remember Isabella's Valentine's Day party at Hobbs Cafe today at 5pm.",
                         "mentions_party": True, "mentions_mayor": False, "replan_sector": "stay",
                         "rel_delta": "warmer", "rel_note": "friendly invitation", "poignancy": 8}
             return stub_answer(role, schema)
@@ -215,3 +216,42 @@ class TestStubTwoDays(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPlanningThought(unittest.TestCase):
+    def _talk(self, thought, day_idx, sim_min):
+        def handler(role, prompt, schema, grammar):
+            if role == "conversation":
+                return {"turns": ["I'm having a Valentine's Day party at Hobbs Cafe today at 5pm!", "That sounds fun, Isabella."],
+                        "summary": "Isabella told Maria about her Valentine's Day party.",
+                        "planning_thought": thought,
+                        "mentions_party": True, "mentions_mayor": False, "replan_sector": "stay",
+                        "rel_delta": "warmer", "rel_note": "friendly invitation", "poignancy": 8}
+            return stub_answer(role, schema)
+        sim, llm = make_sim(handler)
+        sim.sim_min = sim_min
+        isa, maria = sim.agents["Isabella Rodriguez"], sim.agents["Maria Lopez"]
+        sim._start_conversation(isa, maria, day_idx=day_idx, news=[], force_llm=True)
+        return sim, maria
+
+    def test_planning_thought_stored_and_retrieved(self):
+        sim, maria = self._talk("Remember Isabella's Valentine's Day party at Hobbs Cafe on Tuesday at 5pm.", 0, 3 * 60)
+        thoughts = [n for n in maria.memory.nodes if n.description.startswith("For Maria Lopez's planning:")]
+        self.assertEqual(len(thoughts), 1)
+        self.assertEqual(thoughts[0].kind, "thought")
+        self.assertGreaterEqual(thoughts[0].importance, 8)
+        maria.daily_plan = maria.build_schedule(1, sim.maze)
+        maria.plan_day = 1
+        sim.sim_min = 1440 - 435
+        mems = sim._planning_memories(maria, 1)
+        self.assertTrue(any(m.startswith("For Maria Lopez's planning:") for m in mems))
+        self.assertIn("For Maria Lopez's planning:", sim._plan_prompt([maria], 1))
+
+    def test_monday_thought_about_tuesday_does_not_replan_monday(self):
+        sim, maria = self._talk("Remember Isabella's Valentine's Day party at Hobbs Cafe on Tuesday at 5pm.", 0, 3 * 60)
+        self.assertFalse(maria.replan_pending)
+
+    def test_none_thought_is_not_stored(self):
+        sim, maria = self._talk("none", 1, 1440 - 435 + 4 * 60)
+        self.assertFalse(any(n.description.startswith("For Maria Lopez's planning:") for n in maria.memory.nodes))
+        self.assertFalse(maria.replan_pending)

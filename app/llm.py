@@ -109,6 +109,7 @@ def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
                 "maxItems": 2,
             },
             "summary": {"type": "string", "maxLength": 240},
+            "planning_thought": {"type": "string", "maxLength": 220},
             "replan_sector": {"type": "string", "enum": sector_enum},
             "rel_delta": {"type": "string", "enum": ["warmer", "neutral", "cooler"]},
             "rel_note": {"type": "string", "maxLength": 60},
@@ -135,6 +136,8 @@ def utterance_schema(final: bool, valid_sectors: Sequence[str]) -> Dict[str, Any
     required = ["utterance", "end"]
     if final:
         base = conversation_schema(valid_sectors)
+        props["planning_thought"] = {"type": "string", "maxLength": 220}
+        required.append("planning_thought")
         for key in ("summary", "replan_sector", "rel_delta", "rel_note", "poignancy",
                     "mentions_party", "mentions_mayor"):
             props[key] = base["properties"][key]
