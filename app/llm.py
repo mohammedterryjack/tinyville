@@ -33,7 +33,7 @@ THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 FENCE_RE = re.compile(r"```(?:json)?s*(.*?)s*```", re.DOTALL | re.IGNORECASE)
 
 # Shared prefix for llama.cpp prompt-cache reuse across every background call.
-SYSTEM_PREFIX = "You are the narrator of Smallville, a small town. Reply with one compact JSON object only."
+SYSTEM_PREFIX = "You are the narrator of Smallville, a small town. Write in English only. Reply with one compact JSON object only."
 
 # Legacy/static schemas kept for backward compatibility and fallback.
 INTENT_SCHEMA = {
@@ -103,30 +103,59 @@ DAILY_PLAN_SCHEMA = INTENT_SCHEMA
 
 
 def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
-    """Dynamic strict JSON schema for a conversation with constrained replan_sector enum."""
+    """Dynamic strict JSON schema: dialogue first, news/RSVP flags last (neutral order)."""
     sector_enum = ["stay"] + list(dict.fromkeys(valid_sectors))
     return {
         "type": "object",
         "properties": {
             "turns": {
                 "type": "array",
-                "items": {"type": "string", "maxLength": 110},
+                "items": {"type": "string", "maxLength": 120},
                 "minItems": 2,
                 "maxItems": 2,
             },
             "summary": {"type": "string", "maxLength": 100},
-            "mentions_party": {"type": "boolean"},
-            "mentions_mayor": {"type": "boolean"},
-            "rsvp": {"type": "string", "enum": ["none", "attend", "decline", "maybe"]},
             "replan_sector": {"type": "string", "enum": sector_enum},
             "rel_delta": {"type": "string", "enum": ["warmer", "neutral", "cooler"]},
             "rel_note": {"type": "string", "maxLength": 60},
             "poignancy": {"type": "integer", "minimum": 1, "maximum": 10},
+            "mentions_party": {"type": "boolean"},
+            "mentions_mayor": {"type": "boolean"},
+            "rsvp": {"type": "string", "enum": ["none", "attend", "decline", "maybe"]},
         },
         "required": [
-            "turns", "summary", "mentions_party", "mentions_mayor",
-            "rsvp", "replan_sector", "rel_delta", "rel_note", "poignancy",
+            "turns", "summary", "replan_sector", "rel_delta", "rel_note", "poignancy",
+            "mentions_party", "mentions_mayor", "rsvp",
         ],
+        "additionalProperties": False,
+    }
+
+
+def rsvp_batch_schema(agents: Sequence[str], allow_maybe: bool = True) -> Dict[str, Any]:
+    """Dynamic strict JSON schema for batched neutral party RSVP decisions."""
+    uniq = list(dict.fromkeys(agents))
+    n = max(1, len(uniq))
+    opts = ["attend", "decline", "maybe"] if allow_maybe else ["attend", "decline"]
+    return {
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "minItems": n,
+                "maxItems": n,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {"type": "string", "enum": uniq},
+                        "reason": {"type": "string", "maxLength": 55},
+                        "rsvp": {"type": "string", "enum": opts},
+                    },
+                    "required": ["agent", "reason", "rsvp"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["decisions"],
         "additionalProperties": False,
     }
 
@@ -310,7 +339,105 @@ def compact_json_grammar(schema: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+try:  # Installed in the Jetson image (json-repair==0.64.11); optional elsewhere.
+    import json_repair  # type: ignore
+except Exception:  # pragma: no cover
+    json_repair = None
+
+PARSE_STATS = {"strict": 0, "salvage": 0, "repair": 0, "fail": 0}
+
+_PAIR_RE = re.compile(
+    r'"((?:\\.|[^"\\])*)"\s*:\s*(\[[^\[\]]*\]|\{[^{}]*\}|"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?|true|false|null)',
+    re.S,
+)
+
+
+def _raw_ends_in_string(raw: str) -> bool:
+    in_string = False
+    escape = False
+    for ch in raw or "":
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+    return in_string
+
+
+def _salvage_pairs(body: str) -> Dict[str, Any]:
+    """Pull complete "key": value pairs out of broken or truncated JSON text (Oakwood approach)."""
+    found: Dict[str, Any] = {}
+    for m in _PAIR_RE.finditer(body):
+        try:
+            found[m.group(1)] = json.loads(m.group(2))
+        except Exception:
+            continue
+    # turns: keep every finished string even if the array was cut off.
+    m = re.search(r'"turns"\s*:\s*\[(.*)', body, re.S)
+    if m and "turns" not in found:
+        items = re.findall(r'"((?:\\.|[^"\\])*)"\s*(?:,|\]|$)', m.group(1))
+        if items:
+            found["turns"] = [json.loads('"' + x + '"') for x in items]
+    return found
+
+
+def _drop_unfinished_tail(raw: str, obj: Dict[str, Any]) -> Dict[str, Any]:
+    """After repair, drop a trailing turn only when the cut happened inside the turns array."""
+    if not _raw_ends_in_string(raw):
+        return obj
+    turns = obj.get("turns")
+    if isinstance(turns, list) and turns:
+        m = re.search(r'"turns"\s*:\s*\[', raw)
+        if m and "]" not in raw[m.end():]:
+            obj = dict(obj)
+            obj["turns"] = turns[:-1]
+    return obj
+
+
+def _close_truncated(body: str) -> Optional[Dict[str, Any]]:
+    """Repair a JSON object cut off at the end by closing open strings and brackets.
+
+    Only the tail is completed; nothing is invented beyond closing delimiters. A
+    dangling comma or colon at the cut is removed first.
+    """
+    stack: List[str] = []
+    in_string = False
+    escape = False
+    for ch in body:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+    candidate = body
+    if in_string:
+        candidate += '"'
+    candidate = candidate.rstrip()
+    while candidate and candidate[-1] in ",:":
+        candidate = candidate[:-1].rstrip()
+    candidate += "".join(reversed(stack))
+    try:
+        obj = json.loads(candidate)
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
 def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
+    """Strict parse, then salvage of complete fields, then json_repair (Oakwood beacon-game method)."""
     if not raw:
         return None
     text = THINK_RE.sub("", raw).strip()
@@ -320,6 +447,7 @@ def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
     try:
         obj = json.loads(text)
         if isinstance(obj, dict):
+            PARSE_STATS["strict"] += 1
             return obj
     except Exception:
         pass
@@ -329,9 +457,32 @@ def parse_json_robust(raw: str) -> Optional[Dict[str, Any]]:
         try:
             obj = json.loads(text[start : end + 1])
             if isinstance(obj, dict):
+                PARSE_STATS["strict"] += 1
                 return obj
         except Exception:
             pass
+    if start == -1:
+        PARSE_STATS["fail"] += 1
+        return None
+    body = text[start:]
+    # Close a reply that was cut off (unterminated string / missing brackets) and retry strictly.
+    closed = _close_truncated(body)
+    if closed is not None:
+        PARSE_STATS["salvage"] += 1
+        return _drop_unfinished_tail(body, closed)
+    if json_repair is not None:
+        try:
+            repaired = json_repair.loads(body)
+        except Exception:
+            repaired = None
+        if isinstance(repaired, dict) and repaired:
+            PARSE_STATS["repair"] += 1
+            return _drop_unfinished_tail(body, repaired)
+    salvaged = _salvage_pairs(body)
+    if salvaged and "intent" not in salvaged and "agent" not in salvaged and "score" not in salvaged:
+        PARSE_STATS["salvage"] += 1
+        return salvaged
+    PARSE_STATS["fail"] += 1
     return None
 
 
@@ -394,6 +545,7 @@ class LocalLLMClient:
             "daily_intent": int(os.environ.get("LLM_CAP_INTENT", "5")),
             "destination": int(os.environ.get("LLM_CAP_DEST", "2")),
             "poignancy": int(os.environ.get("LLM_CAP_POIGNANCY", "1")),
+            "rsvp": int(os.environ.get("LLM_CAP_RSVP", "2")),
             "reflection": int(os.environ.get("LLM_CAP_REFLECT", "1")),
         }
         # Per-type real-time rate limits (calls/minute). 0 disables the limit.
@@ -431,6 +583,7 @@ class LocalLLMClient:
             "decide_to_talk": 0,
             "destination": 0,
             "poignancy": 0,
+            "rsvp": 0,
             "reflection": 0,
             "interview": 0,
         }
@@ -551,7 +704,7 @@ class LocalLLMClient:
         on_drop: Optional[Callable[[str], None]] = None,
         grammar: Optional[str] = None,
     ) -> bool:
-        if not self.enabled:
+        if not self.enabled or self._stop:
             return False
         reason = ""
         evicted: Optional[_LLMJob] = None
@@ -657,7 +810,7 @@ class LocalLLMClient:
             "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        if not grammar and job_type in ("conversation", "daily_intent", "destination", "poignancy") and schema.get("properties"):
+        if not grammar and job_type in ("conversation", "daily_intent", "destination", "poignancy", "rsvp") and schema.get("properties"):
             grammar = compact_json_grammar(schema)
         if grammar:
             # Custom GBNF only (Oakwood pattern: avoid optional-whitespace schema bloat).
@@ -807,6 +960,7 @@ class LocalLLMClient:
                 "calls_by_type": dict(self.calls_by_type),
                 "dropped": dict(self.dropped),
                 "dropped_total": sum(self.dropped.values()),
+                "parse_stats": dict(PARSE_STATS),
             }
 
 

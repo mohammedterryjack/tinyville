@@ -165,7 +165,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DEFAULT_AGENTS` | `12` | Starting population; `25` for Full Smallville |
+| `DEFAULT_AGENTS` | `25` | Starting population; `25` for Full Smallville |
 | `DEFAULT_SPEED` | `2` | Simulated minutes per real second |
 | `PORT` | `8093` | Web server port |
 | `LLM_BUDGET_FRACTION` | `0.45` | Target share of measured LLM capacity (0.05–0.9) |
@@ -214,6 +214,7 @@ Add `-e DEFAULT_AGENTS=25` to the Docker command to override a setting.
 
 | Version | Highlights |
 | --- | --- |
+| 0.4.1 | Off-tick midday reflections (3× lower max tick), Oakwood JSON repair, Stanford-adapted neutral prompts with dialogue-grounded flags & batched RSVP resolution, hourly destinations, poignancy gating, weighted budget, and 25-agent default (12 kept as light option) |
 | 0.4 | Faithful LLM roles: memory-grounded chats written to memory, emergent diffusion & RSVP attendance, GBNF decide-to-talk, constrained destination & plan batches, qualitative relationship notes, and unbiased salience |
 | 0.3.1 | Background nightly reflections for smoother nights; cleaner dialogue; removed the spare CPU LLM |
 | 0.3 | Adaptive LLM budget, pre-written conversations and smoother speech bubbles |

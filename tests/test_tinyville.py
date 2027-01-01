@@ -324,7 +324,7 @@ class TestV03TimeoutAndHealth(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-            self.assertEqual(h["version"], "0.4")
+            self.assertEqual(h["version"], "0.4.1")
             for key in ("llm_conversations_shown", "llm_conversations_discarded",
                         "llm_conversations_avg_wait_s", "llm_budget"):
                 self.assertIn(key, h)
@@ -473,16 +473,16 @@ class TestBudgetAndCast(unittest.TestCase):
         emb = LocalEmbedder(os.environ.get("EMBED_MODEL_DIR", "/tmp/models/minilm"))
         return TinyvilleSimulation(DATA_DIR, agent_count=n, llm_client=llm or LocalLLMClient(enabled=False), embedder=emb, seed=seed)
 
-    def test_default_is_story_cast_of_12(self):
+    def test_default_is_full_25_and_12_is_story_cast(self):
         sim = TinyvilleSimulation(
             DATA_DIR, llm_client=LocalLLMClient(enabled=False),
             embedder=LocalEmbedder("/nonexistent"), seed=1)
-        self.assertEqual(sim.agent_count, 12)
+        self.assertEqual(sim.agent_count, 25)
+        light = self._sim(12)
+        self.assertEqual(light.agent_count, 12)
         for name in ("Isabella Rodriguez", "Maria Lopez", "Klaus Mueller", "Ayesha Khan", "Hailey Johnson",
                      "Sam Moore", "Jennifer Moore", "Tom Moreno", "Latoya Williams", "John Lin", "Mei Lin", "Eddy Lin"):
-            self.assertIn(name, sim.agent_order)
-        full = self._sim(25)
-        self.assertEqual(full.agent_count, 25)
+            self.assertIn(name, light.agent_order)
 
     def test_destinations_are_reachable(self):
         sim = self._sim(25)
@@ -802,7 +802,7 @@ class TestV04FaithfulRoles(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
-                self.assertEqual(h["version"], "0.4")
+                self.assertEqual(h["version"], "0.4.1")
                 self.assertIn("roles", h["llm"])
                 for role in ("conversation", "decide_to_talk", "destination", "daily_intent", "reflection", "poignancy", "interview"):
                     self.assertIn(role, h["llm"]["roles"])
@@ -881,3 +881,113 @@ class TestV04FaithfulRoles(unittest.TestCase):
             self.assertIn("Oak Hill College", sent[0]["grammar"])
         finally:
             llm.stop()
+
+
+    def test_v041_oakwood_json_repair_truncation_and_salvage(self):
+        raw1 = '{"turns":["How is your research going?","Going well, thanks!"],"summary":"They chatted about research'
+        parsed1 = parse_json_robust(raw1)
+        self.assertIsNotNone(parsed1)
+        self.assertEqual(parsed1["turns"], ["How is your research going?", "Going well, thanks!"])
+
+        raw2 = '{"turns":["Hello Maria","I am working on my comp'
+        parsed2 = parse_json_robust(raw2)
+        self.assertIsNotNone(parsed2)
+        self.assertEqual(parsed2["turns"], ["Hello Maria"])
+
+        raw3 = '{"plans":[{"intent":"study physics","wake_hour":8},{"intent":"paint","wake_hour":7'
+        parsed3 = parse_json_robust(raw3)
+        self.assertIsNotNone(parsed3)
+        self.assertEqual(len(parsed3["plans"]), 2)
+
+    def test_v041_dialogue_first_flag_grounding(self):
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "conversation":
+                return {
+                    "turns": ["Nice weather at the cafe today!", "Yes, the coffee smells great."],
+                    "summary": "Chatted about weather and coffee.",
+                    "replan_sector": "stay",
+                    "rel_delta": "warmer",
+                    "rel_note": "friendly coffee chat",
+                    "poignancy": 3,
+                    "mentions_party": True,
+                    "mentions_mayor": True,
+                    "rsvp": "attend",
+                }
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        isa = sim.agents["Isabella Rodriguez"]
+        maria = sim.agents["Maria Lopez"]
+        sim._start_conversation(isa, maria, day_idx=0, news=[], force_llm=True)
+        self.assertFalse(maria.knows_party)
+        self.assertFalse(maria.attending_party)
+        self.assertFalse(maria.knows_mayor)
+
+    def test_v041_batched_rsvp_resolution_attend_and_decline(self):
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "rsvp":
+                ags = schema["properties"]["decisions"]["items"]["properties"]["agent"]["enum"]
+                return {
+                    "decisions": [
+                        {"agent": n, "reason": "free at 5pm" if i == 0 else "busy studying", "rsvp": "attend" if i == 0 else "decline"}
+                        for i, n in enumerate(ags)
+                    ]
+                }
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        maria = sim.agents["Maria Lopez"]
+        klaus = sim.agents["Klaus Mueller"]
+        for ag in (maria, klaus):
+            ag.knows_party = True
+            ag.party_rsvp = "maybe"
+        sim._maybe_resolve_rsvps(day_idx=1, mod=13 * 60)
+        self.assertEqual(maria.party_rsvp, "attend")
+        self.assertTrue(maria.attending_party)
+        self.assertEqual(klaus.party_rsvp, "decline")
+        self.assertFalse(klaus.attending_party)
+        sp = {s["id"]: s for s in sim.spread_metrics()}["valentines_party"]
+        self.assertEqual(sp["declined"], 1)
+
+    def test_v041_midday_reflection_off_tick_and_hourly_destinations(self):
+        llm = LocalLLMClient(enabled=False)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        sim.llm.enabled = True
+        sim.llm.healthy = True
+        ag = sim.agents[sim.agent_order[0]]
+        for i in range(5):
+            ag.memory.add(f"Significant event number {i} happened in town.", "event", i, importance=8)
+        ag.memory.importance_accumulator = 200
+        sim._ticker_thread = threading.current_thread()
+        sim._maybe_midday_reflection(day_idx=0, mod=12 * 60)
+        self.assertEqual(len(sim.__dict__.get("_midday_reflection_jobs", [])), 1)
+        sim._ticker_thread = None
+
+    def test_v041_template_chat_queues_poignancy(self):
+        def handler(jtype, prompt, schema, grammar):
+            if jtype == "poignancy":
+                ids = schema["properties"]["scores"]["items"]["properties"]["id"]["enum"]
+                return {"scores": [{"id": i, "score": 3} for i in ids]}
+            return None
+
+        llm = _SyncStubLLM(handler)
+        emb = LocalEmbedder("/nonexistent-fallback")
+        sim = TinyvilleSimulation(DATA_DIR, agent_count=12, llm_client=llm, embedder=emb, seed=42)
+        sim.llm_adaptive = False
+        sim.llm_conv_enabled = False
+        a, b = sim.agents["Maria Lopez"], sim.agents["Klaus Mueller"]
+        for _ in range(3):
+            sim._start_conversation(a, b, day_idx=0, news=[])
+            a.chat_partner = b.chat_partner = None
+        self.assertGreaterEqual(len(sim._poignancy_buffer), 5)
+        sim._maybe_request_poignancy()
+        self.assertTrue(any(x["job_type"] == "poignancy" for x in llm.seen))
+

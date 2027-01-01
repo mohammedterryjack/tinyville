@@ -43,6 +43,7 @@ from .llm import (
     decide_to_talk_grammar,
     destination_batch_schema,
     poignancy_batch_schema,
+    rsvp_batch_schema,
 )
 from .maze import Maze, Tile
 from .memory import MemoryStream
@@ -499,6 +500,7 @@ class Agent:
         self.reflected_day: int = -1
         self.midday_reflected_day: int = -1
         self.dest_routed_blocks: Set[Tuple[int, int]] = set()
+        self.rsvp_requested_day: int = -1
 
         self.asleep: bool = False
 
@@ -625,7 +627,7 @@ class TinyvilleSimulation:
         self.all_specs: List[Dict[str, Any]] = json.loads(
             (self.data_dir / "personas_n25.json").read_text(encoding="utf-8")
         )
-        default_n = int(os.environ.get("DEFAULT_AGENTS", "12"))
+        default_n = int(os.environ.get("DEFAULT_AGENTS", "25"))
         # Story cast for the default 12-resident town: the Valentine's party circle
         # (Isabella + Maria, Klaus, Ayesha, Hailey) and Sam's mayoral circle
         # (Sam + Jennifer, Tom, Latoya, John, Mei, Eddy). Any other count uses the
@@ -677,7 +679,7 @@ class TinyvilleSimulation:
         self.llm_conv_stats = self._new_llm_conv_stats()
         self._sim_accum: float = 0.0
         self.prefetches: Dict[Tuple[str, str], Prefetch] = {}
-        self._budget_tokens = 1.0
+        self._budget_tokens = 3.0
         self._budget_t = time.monotonic()
         self._budget_last_speed = self.speed
         self._budget_target_integral = 0.0  # target LLM conversations, integrated over real time
@@ -784,22 +786,22 @@ class TinyvilleSimulation:
         dt = max(0.0, now - self._budget_t)
         self._budget_t = now
         rate = self.budget_rates()["target_per_real_s"]
-        burst = 2.0
+        burst = 4.0
         self._budget_tokens = min(burst, self._budget_tokens + dt * rate)
         self._budget_target_integral += dt * rate
 
-    def _take_budget(self) -> bool:
+    def _take_budget(self, cost: float = 1.0) -> bool:
         if not self.llm_adaptive:
             return True
         self._refresh_budget()
-        if self._budget_tokens >= 1.0:
-            self._budget_tokens -= 1.0
+        if self._budget_tokens >= cost:
+            self._budget_tokens -= cost
             return True
         return False
 
-    def _refund_budget(self) -> None:
+    def _refund_budget(self, cost: float = 1.0) -> None:
         if self.llm_adaptive:
-            self._budget_tokens = min(2.0, self._budget_tokens + 1.0)
+            self._budget_tokens = min(4.0, self._budget_tokens + cost)
 
     def _budget_available(self) -> bool:
         if not self.llm_adaptive:
@@ -904,8 +906,11 @@ class TinyvilleSimulation:
             a = self.agents.get(conv.participants[0])
             b = self.agents.get(conv.participants[1])
             if a and b:
-                a.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=b.name)
-                b.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+                n_a = a.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=b.name)
+                n_b = b.memory.add(conv.summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+                if self.llm.enabled and self.llm_poignancy != "0":
+                    self._queue_poignancy(a.name, n_a.node_id, conv.summary)
+                    self._queue_poignancy(b.name, n_b.node_id, conv.summary)
                 self._log_feed("chat", conv.summary, [a.name, b.name])
 
     def _update_conversations(self) -> None:
@@ -980,7 +985,7 @@ class TinyvilleSimulation:
             self.role_stats = self._new_role_stats()
             if self.__dict__.get("_reflection_work") is not None:
                 self._reflection_work["backlog"].clear()
-            self._budget_tokens = 1.0
+            self._budget_tokens = 3.0
             self._budget_t = time.monotonic()
             self._budget_target_integral = 0.0
             for k in self.budget_stats:
@@ -1170,11 +1175,13 @@ class TinyvilleSimulation:
                     ag.arrived = True
                     self._refresh_label(ag)
 
-            # 3. Daily LLM plans/intents and batched destination choice
+            # 3. Daily LLM plans/intents, batched destination choice, and RSVP resolution
             if self.llm.enabled:
                 self._maybe_request_intents(day_idx, mod)
                 if self.llm_destinations and self.sim_min % 15 == 0:
                     self._maybe_request_destinations(day_idx, mod)
+                if not self.legacy_diffusion and self.sim_min % 20 == 10:
+                    self._maybe_resolve_rsvps(day_idx, mod)
 
             # 4. Nightly + poignancy-triggered reflection
             self._nightly_reflection_tick(day_idx, mod)
@@ -1356,17 +1363,26 @@ class TinyvilleSimulation:
         place = a.current_sector or "Smallville"
         a_act = a.block.activity if a.block else a.current_activity
         b_act = b.block.activity if b.block else b.current_activity
-        a_mems = a.memory.retrieve(f"{b.name} {place} party mayor", self.sim_min, top_k=2)
-        b_mems = b.memory.retrieve(f"{a.name} {place} party mayor", self.sim_min, top_k=2)
+        # Stanford decide_to_talk_v2 adapted to compact GBNF JSON.
+        a_mems = a.memory.retrieve(f"{b.name} {place}", self.sim_min, top_k=2)
         rel_note = self.relationships.get_note(a.name, b.name)
         rel_str = f" Note: {rel_note}." if rel_note else ""
-        a_mem_s = "; ".join(m.description[:75] for m in a_mems)
-        b_mem_s = "; ".join(m.description[:75] for m in b_mems)
+        a_mem_s = " ".join(m.description[:90] for m in a_mems)
+        last = a.pair_last_chat.get(b.name)
+        last_txt = (
+            f"{a.name} and {b.name} last chatted {self.sim_min - last} minutes ago."
+            if last is not None else f"{a.name} and {b.name} have not chatted today."
+        )
+        a_desc = f"{a.name} is on the way to {a_act}" if a.path else f"{a.name} is currently {a_act}"
+        b_desc = f"{b.name} is on the way to {b_act}" if b.path else f"{b.name} is currently {b_act}"
         user = (
-            f"{a.first_name} ({a.role}, {a_act}) sees {b.first_name} ({b.role}, {b_act}) at {place}.{rel_str}\n"
-            f"{a.first_name} remembers: {a_mem_s or 'nothing special'}.\n"
-            f"{b.first_name} remembers: {b_mem_s or 'nothing special'}.\n"
-            f"Should they stop to talk? Pick topic from none, party, mayor, memory, smalltalk."
+            f"Context: {a.name} ({a.innate}; {a.role}) sees {b.name} ({b.role}) at {place}.{rel_str} "
+            f"{a.first_name}'s memories: {a_mem_s or 'nothing special'}.\n"
+            f"Right now it is {self.current_datetime().strftime('%B %d, %H:%M')}. {last_txt}\n"
+            f"{a_desc}. {b_desc}.\n"
+            f"Question: Would {a.name} initiate a conversation with {b.name} right now? "
+            f"(Say false if they are busy, focused, or just chatted; true if they would naturally greet or talk.)\n"
+            f'Return JSON: {{"talk": true/false, "topic": "none"|"smalltalk"|"memory"|"party"|"mayor"}}.'
         )
         enqueued_min = self.sim_min
 
@@ -1387,7 +1403,7 @@ class TinyvilleSimulation:
                     b.pair_last_chat[a.name] = self.sim_min - max(0, self.chat_cooldown - 15)
                     return
                 topic = str(res.get("topic", "smalltalk")).strip().lower()
-                hint_topics = [topic] if topic in ("party", "mayor") else []
+                hint_topics = []  # v0.4.1: never suggest a news topic
                 self._start_conversation(a, b, day_idx, [], chosen_topic=topic, force_llm=True, hint_topics=hint_topics)
 
         def on_drop(_reason: str) -> None:
@@ -1423,7 +1439,7 @@ class TinyvilleSimulation:
             self._note_role("decide_to_talk", "fallbacks")
             return False
         if self.llm_adaptive:
-            self._take_budget()
+            self._take_budget(0.35)
         return True
 
     def _start_conversation(
@@ -1517,8 +1533,11 @@ class TinyvilleSimulation:
         if not queued:
             self._note_role("conversation", "fallbacks")
             self.relationships.bump(a.name, b.name, 0.03)
-            a.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=b.name)
-            b.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+            n_a = a.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=b.name)
+            n_b = b.memory.add(summary, kind="chat", sim_min=self.sim_min, partner=a.name)
+            if self.llm.enabled and self.llm_poignancy != "0":
+                self._queue_poignancy(a.name, n_a.node_id, summary)
+                self._queue_poignancy(b.name, n_b.node_id, summary)
             self._log_feed("chat", summary, [a.name, b.name])
 
     # ------------------------------------------------------------------ LLM conversation choice
@@ -1645,6 +1664,10 @@ class TinyvilleSimulation:
     def _valid_replan_sectors(self) -> List[str]:
         return [HOME] + list(PUBLIC_HUBS)
 
+    def _short_bio(self, ag: Agent) -> str:
+        """Concise Stanford-style character summary for local Qwen3-1.7B."""
+        return f"{ag.name} ({ag.age}, {ag.innate}): {ag.role}. {ag.currently[:130]}"
+
     def _conversation_prompt(
         self,
         first: Agent,
@@ -1655,37 +1678,37 @@ class TinyvilleSimulation:
         place: str,
         chosen_topic: str = "",
     ) -> str:
+        """Adapted from Stanford's create_conversation_v2: both characters' bios,
+        memories retrieved neutrally around the other person and situation, time,
+        activities and location, with dialogue first and news/RSVP flags last."""
         a_act = first.block.activity if first.block else first.current_activity
         b_act = second.block.activity if second.block else second.current_activity
-        q_a = f"{second.name} {place} {chosen_topic or ' '.join(topics)} {a_act}"
-        q_b = f"{first.name} {place} {chosen_topic or ' '.join(topics)} {b_act}"
-        mems_a = first.memory.retrieve(q_a, self.sim_min, top_k=3)
-        mems_b = second.memory.retrieve(q_b, self.sim_min, top_k=3)
-        a_mem_txt = "; ".join(m.description[:85] for m in mems_a) or first.currently[:85]
-        b_mem_txt = "; ".join(m.description[:85] for m in mems_b) or second.currently[:85]
+        mems_a = first.memory.retrieve(f"{second.name} {place} {a_act}", self.sim_min, top_k=2)
+        mems_b = second.memory.retrieve(f"{first.name} {place} {b_act}", self.sim_min, top_k=2)
+        a_mem_txt = "; ".join(m.description[:90] for m in mems_a) or "nothing special"
+        b_mem_txt = "; ".join(m.description[:90] for m in mems_b) or "nothing special"
         rel_note = self.relationships.get_note(first.name, second.name)
-        if second.name not in first.met:
-            rel = "meeting for the first time"
-        elif self.relationships.get(first.name, second.name) >= 0.35:
-            rel = "friends"
-        elif self.relationships.get(first.name, second.name) < 0:
-            rel = "uneasy acquaintances"
-        else:
-            rel = "acquaintances"
-        rel_desc = f"{rel} ({rel_note})" if rel_note else rel
-        topic_hint = f" Suggested topic: {chosen_topic}." if chosen_topic and chosen_topic != "none" else ""
+        note_txt = f" Relationship note: {rel_note}." if rel_note else ""
+        topic_hint = ""
         if self.legacy_diffusion and kind == "news" and topics:
             facts = self._news_facts(first, topics, day_idx)
             topic_hint = f" {first.first_name} shares: {'; '.join(facts)}."
+        dt = self.current_datetime()
         return (
-            f"{first.first_name} ({first.role}, {a_act}) chats with {second.first_name} ({second.role}, {b_act}) "
-            f"at {place or 'Smallville'}; they are {rel_desc}.{topic_hint}\n"
-            f"{first.first_name}'s memories: {a_mem_txt}\n"
-            f"{second.first_name}'s memories: {b_mem_txt}\n"
-            f"Return JSON: a dialogue of exactly 2 short lines. The first line is spoken by the first character directly to the second, and the second line is the second character's reply. Use first and second person (I and you), under 14 words each, no speaker labels, a 1-sentence summary, "
-            f"mentions_party/mentions_mayor booleans (true ONLY if actually mentioned), rsvp (attend/decline/maybe/none — "
-            f"characters may decline if busy or uninterested), replan_sector ('stay' unless changing plans), "
-            f"rel_delta (warmer/neutral/cooler), short rel_note (under 8 words), and poignancy (1-10)."
+            f"Character 1: {self._short_bio(first)}\n"
+            f"Character 2: {self._short_bio(second)}\n"
+            f"Context: It is {dt.strftime('%A %b %d, %H:%M')} at {place or 'Smallville'}.{note_txt}{topic_hint}\n"
+            f"{first.first_name} is {a_act}; remembers: {a_mem_txt}\n"
+            f"{second.first_name} is {b_act}; remembers: {b_mem_txt}\n"
+            f"What would {first.first_name} and {second.first_name} talk about now?\n"
+            f"Return JSON in English: turns=[{first.first_name}'s line, {second.first_name}'s reply] "
+            f"(each 1 complete sentence under 14 words, first/second person, no names/labels), "
+            f"summary (1 sentence), replan_sector ('stay' unless {second.first_name} changes plans), "
+            f"rel_delta (warmer/neutral/cooler), rel_note (<8 words on their relationship), "
+            f"poignancy (1=mundane small talk, 5=notable chat, 8-10=major news/conflict), "
+            f"mentions_party (false unless turns mention Isabella's party), "
+            f"mentions_mayor (false unless turns mention mayor/election), "
+            f"rsvp ('none' unless turns discuss attending Isabella's party; if invited, {second.first_name} weighs own schedule/lifestyle and may attend, decline, or maybe)."
         )
 
     @staticmethod
@@ -1712,16 +1735,18 @@ class TinyvilleSimulation:
                         speaker = person
                 line = line[m.end():].strip()
             # Small models occasionally leak JSON punctuation into a spoken line.
-            line = re.sub(r"\s*[\]\}]+\s*$", "", line).strip()
+            line = re.sub(r"""['"\u2018\u2019\u201c\u201d]?\s*[\]\}]+\.?\s*$""", "", line).strip()
             line = line.strip('"').strip()
             if len(line) >= 2 and line[0] == "'" and line[-1] == "'":
                 line = line[1:-1].strip()
-            elif len(line) >= 3 and line[0] in "\"'" and line[-2] == line[0] and line[-1] in ".!?":
+            elif len(line) >= 3 and line[0] in ('"', "'") and line[-2] == line[0] and line[-1] in ".!?":
                 line = line[1:-2].strip() + line[-1]
+            elif len(line) >= 2 and line[0] == "'" and not line.endswith("'"):
+                line = line[1:].strip()
             if line.endswith(","):
                 line = line[:-1].rstrip() + "."
             if line:
-                turns.append({"speaker": speaker.name, "text": line[:100]})
+                turns.append({"speaker": speaker.name, "text": line[:120]})
         if len(turns) >= 2 and turns[0]["speaker"] == turns[1]["speaker"]:
             # A model may name the listener on both lines; keep it a dialogue.
             turns[1]["speaker"] = second.name if turns[0]["speaker"] == first.name else first.name
@@ -1745,6 +1770,33 @@ class TinyvilleSimulation:
             m["shown_prefetched"] += 1
         m["wait_s"] += max(0.0, waited)
         m["wait_count"] += 1
+
+    @staticmethod
+    def _dialogue_mentions(turns: List[Dict[str, str]], topic: str) -> bool:
+        text = " ".join(str(t.get("text", "")) for t in turns).lower()
+        if topic == "party":
+            return bool(re.search(r"valentine|\bparty\b|\bparties\b", text))
+        return bool(re.search(r"\bmayor|election", text))
+
+    def _rsvp_from_dialogue(self, turns: List[Dict[str, str]], listener: Agent, teller: Agent) -> str:
+        """Read the invited person's own reply: attend, decline, maybe, or none."""
+        replies = [str(t.get("text", "")) for t in turns if t.get("speaker") == listener.name]
+        if not replies:
+            replies = [str(t.get("text", "")) for t in turns[1:]]
+        text = " ".join(replies).lower().replace("’", "'")
+        if re.search(
+            r"\b(can't|cannot|can not|won't|will not|unable|decline|skip|not going|don't think i can|do not think i can|have to (work|study|finish)|need to (work|study|finish)|too busy)",
+            text,
+        ):
+            return "decline"
+        if re.search(r"\b(maybe|perhaps|might|not sure|unsure|let me (see|check|think)|i'll see|try to|possibly|depends)", text):
+            return "maybe"
+        if re.search(
+            r"\b(i'll be there|i will be there|i'd love|i would love|love to|count me in|see you there|i'll come|i will come|happy to|sounds (lovely|great|fun)|yes|sure|of course|definitely|absolutely|looking forward)",
+            text,
+        ):
+            return "attend"
+        return "none"
 
     def _apply_llm_conversation_effects(
         self,
@@ -1787,8 +1839,12 @@ class TinyvilleSimulation:
         if self.legacy_diffusion:
             return
 
-        mentions_party = bool(res.get("mentions_party"))
-        mentions_mayor = bool(res.get("mentions_mayor"))
+        # v0.4.1: dialogue-first grounding. A model flag only counts when the spoken
+        # lines actually mention the topic (preventing false-positive flag spread).
+        dlg_party = self._dialogue_mentions(turns, "party")
+        dlg_mayor = self._dialogue_mentions(turns, "mayor")
+        mentions_party = (bool(res["mentions_party"]) and dlg_party) if "mentions_party" in res else dlg_party
+        mentions_mayor = (bool(res["mentions_mayor"]) and dlg_mayor) if "mentions_mayor" in res else dlg_mayor
         rsvp = str(res.get("rsvp") or "none").strip().lower()
         if rsvp not in ("none", "attend", "decline", "maybe"):
             rsvp = "none"
@@ -1810,6 +1866,7 @@ class TinyvilleSimulation:
                     listener.party_rsvp = "decline"
                     listener.remove_party_from_plan()
                 elif listener.party_rsvp == "none":
+                    # Undecided after hearing about the party; resolves via _maybe_resolve_rsvps.
                     listener.party_rsvp = "maybe"
 
         if mentions_mayor and (first.knows_mayor or second.knows_mayor):
@@ -1903,7 +1960,7 @@ class TinyvilleSimulation:
             conv.realtime = False
             conv.llm_state = "none"
             if self.llm_adaptive:
-                self._budget_tokens = min(2.0, self._budget_tokens + 1.0)
+                self._refund_budget(1.0)
             return False
         if count:
             self._count_llm_conv(a, b, day_idx)
@@ -2056,7 +2113,7 @@ class TinyvilleSimulation:
             self.budget_stats["prefetch_started"] += 1
         else:
             self.prefetches.pop(pf.pair, None)
-            self._budget_tokens = min(2.0, self._budget_tokens + 1.0)
+            self._refund_budget(1.0)
 
     def _adopt_prefetch(self, a: Agent, b: Agent, conv: ActiveConversation) -> bool:
         """Use a pre-fetched reply for this conversation if it matches. Returns True if handled."""
@@ -2104,24 +2161,30 @@ class TinyvilleSimulation:
         ]
         if not pending or not self.llm.check_health():
             return
-        for i in range(0, len(pending), self.intent_batch):
-            batch = pending[i : i + self.intent_batch]
-            self._enqueue_intent_batch(batch, day_idx)
+        # v0.4.1: enqueue at most one batch per tick so 25-agent mornings don't run
+        # 25 uncached ONNX embeddings on a single tick.
+        self._enqueue_intent_batch(pending[: self.intent_batch], day_idx)
 
     def _enqueue_intent_batch(self, batch: List[Agent], day_idx: int) -> None:
         dt = self.current_datetime()
         lines = []
         for k, ag in enumerate(batch, 1):
             focus = ag.currently.replace(ag.name, "").strip()[:75]
-            mems = ag.memory.retrieve(f"{ag.name} plans reflections party mayor", self.sim_min, top_k=2)
+            mems = ag.memory.retrieve(f"{ag.name} plans for today", self.sim_min, top_k=2)
             mem_s = "; ".join(m.description[:65] for m in mems)
             extra = f" | mem: {mem_s}" if mem_s else ""
-            lines.append(f"{k}. {ag.name} ({ag.role}): {focus}{extra}")
+            rsvp_txt = ""
+            if ag.knows_party and ag.name != "Isabella Rodriguez":
+                rsvp_txt = f" | knows about Isabella's Valentine's party, current answer: {ag.party_rsvp}"
+            lines.append(f"{k}. {ag.name} ({ag.role}; {ag.lifestyle[:60]}): {focus}{extra}{rsvp_txt}")
         valid_sectors = [HOME] + list(PUBLIC_HUBS)
         user = (
             f"Today is {dt.strftime('%A %b %d')}. For each resident in order, choose wake_hour (6-9), "
             f"a short personal intent (<12 words), optional schedule override (override_hour 0 for none, or 9/11/13/15/17/19, "
-            f"override_sector from {valid_sectors} or 'none', short override_activity), and party_rsvp (attend/decline/none).\n"
+            f"override_sector from {valid_sectors} or 'none', short override_activity), and party_rsvp. "
+            f"party_rsvp: only for a resident listed as knowing about the party, weighing their own plans, commitments, "
+            f"lifestyle and how they know Isabella; attend, decline, or none if still undecided. Otherwise none. "
+            f"The intent must be a short phrase, never a field name.\n"
             + "\n".join(lines)
         )
         names = [ag.name for ag in batch]
@@ -2158,7 +2221,7 @@ class TinyvilleSimulation:
                             ag.apply_plan_override(oh, os_sec, os_act, self.maze)
                         pr = str(item.get("party_rsvp") or "none").strip().lower()
                         if ag.knows_party and ag.name != "Isabella Rodriguez":
-                            if pr == "attend":
+                            if pr == "attend" and (day_idx == PARTY_DAY or ag.party_rsvp == "attend"):
                                 ag.party_rsvp = "attend"
                                 ag.ensure_party_in_plan(day_idx)
                             elif pr == "decline":
@@ -2204,14 +2267,14 @@ class TinyvilleSimulation:
             self.intent_batches += 1
             if self.llm_adaptive:
                 self._refresh_budget()
-                self._budget_tokens = max(-2.0, self._budget_tokens - 1.0)
+                self._budget_tokens = max(0.0, self._budget_tokens - 0.5)
             for ag in batch:
                 ag.intent_requested_day = day_idx
 
     def _maybe_request_destinations(self, day_idx: int, mod: int) -> None:
         if mod < 8 * 60 + 30 or mod > 20 * 60 + 30:
             return
-        slot = (day_idx * 24 + mod // 60) // 3
+        slot = day_idx * 24 + mod // 60  # v0.4.1: one batched destination choice per sim-hour
         if slot == self._dest_last_slot:
             return
         if not self._gpu_has_free_slot() or not self._budget_available():
@@ -2246,11 +2309,13 @@ class TinyvilleSimulation:
             mems = ag.memory.retrieve(f"{ag.name} {ag.intent} plans", self.sim_min, top_k=2)
             mem_s = "; ".join(m.description[:60] for m in mems)
             lines.append(
-                f"{k}. {ag.name} ({ag.role}), intent='{ag.intent[:45]}', default={blk.sector}/{blk.activity[:30]} | mem: {mem_s}"
+                f"{k}. {ag.name} ({ag.role}), intent='{ag.intent[:45]}', default={blk.sector}/{blk.activity[:60]} | mem: {mem_s}"
             )
         user = (
-            f"Choose the next destination sector, arena, and short activity (<8 words) for each resident "
-            f"based on their role, intent, and recent memories. Valid sectors: {valid_sectors}.\n"
+            "Task -- choose an appropriate area from the area options for a task at hand.\n"
+            "* Stay in the current area if the activity can be done there. Only go out if the activity needs to take place in another place.\n"
+            f"* Must be one of the area options, verbatim: {valid_sectors}.\n"
+            "For each resident, give the sector, the arena, and a short activity (<8 words).\n"
             + "\n".join(lines)
         )
         schema = destination_batch_schema(ag_names, valid_sectors, valid_arenas)
@@ -2317,7 +2382,9 @@ class TinyvilleSimulation:
     def _maybe_request_poignancy(self) -> None:
         if len(self._poignancy_buffer) < 5:
             return
-        if self.llm_poignancy == "auto" and not (self._gpu_idle() and self._budget_available()):
+        # v0.4.1: background priority already yields to conversations; requiring a fully
+        # idle GPU starved this role. Run when a slot is free and spare budget remains.
+        if self.llm_poignancy == "auto" and not (self._gpu_has_free_slot() and self._budget_available()):
             return
         if not self.llm.check_health():
             return
@@ -2325,7 +2392,11 @@ class TinyvilleSimulation:
         del self._poignancy_buffer[:6]
         ids = [nid for _, nid, _ in batch]
         lines = [f"{nid}: {txt}" for _, nid, txt in batch]
-        user = "Rate the emotional/social poignancy (1=mundane, 10=major life/town news) of each memory:\n" + "\n".join(lines)
+        user = (
+            "On the scale of 1 to 10, where 1 is purely mundane (e.g., routine morning greetings) and 10 is "
+            "extremely poignant (e.g., a conversation about breaking up, a fight), rate the likely poignancy of "
+            "each memory for the resident who has it. Return JSON scores with each id.\n" + "\n".join(lines)
+        )
         schema = poignancy_batch_schema(ids)
         self._note_role("poignancy", "attempted")
 
@@ -2365,9 +2436,115 @@ class TinyvilleSimulation:
         )
         if ok:
             if self.llm_adaptive:
-                self._take_budget()
+                self._take_budget(0.5)
         else:
             self._note_role("poignancy", "fallbacks")
+
+    def _maybe_resolve_rsvps(self, day_idx: int, mod: int) -> None:
+        """Batch undecided ('maybe') party RSVPs into one neutral LLM decision.
+
+        Residents weigh their 5pm schedule, commitments, lifestyle, and relationship
+        with Isabella. On Day 1 they may remain 'maybe'; on Day 2 before the party
+        (by 16:30) they resolve to 'attend' or 'decline'.
+        """
+        if day_idx > PARTY_DAY or (day_idx == PARTY_DAY and mod >= PARTY_START - 20):
+            return
+        if mod < 9 * 60 or mod > 21 * 60:
+            return
+        if not (self._gpu_has_free_slot() and self._budget_available() and self.llm.check_health()):
+            return
+        allow_maybe = day_idx < PARTY_DAY or mod < 12 * 60
+        phase = 0 if allow_maybe else 1
+        cands = [
+            self.agents[n] for n in self.agent_order
+            if self.agents[n].knows_party
+            and self.agents[n].name != "Isabella Rodriguez"
+            and self.agents[n].party_rsvp == "maybe"
+            and self.agents[n].rsvp_requested_day < day_idx * 2 + phase
+        ]
+        if not cands:
+            return
+        batch = cands[: self.intent_batch]
+        names = [ag.name for ag in batch]
+        rows = []
+        for ag in batch:
+            plan5 = "free"
+            for b in ag.daily_plan:
+                if b.start_min <= PARTY_START:
+                    plan5 = f"{b.activity} at {b.sector}"
+            rel = self.relationships.get(ag.name, "Isabella Rodriguez")
+            rel_s = (
+                "close friend" if rel >= 0.4
+                else ("friendly acquaintance" if rel >= 0.15 else ("uneasy" if rel < 0 else "acquaintance"))
+            )
+            rows.append(
+                f"- {ag.name} ({ag.innate}): {ag.role}. {ag.lifestyle} "
+                f"At 5pm: {plan5}. Knows Isabella: {rel_s}. Focus: {ag.currently[:95]}"
+            )
+        opts = "attend, decline, or maybe" if allow_maybe else "attend or decline"
+        user = (
+            "Isabella Rodriguez is hosting a Valentine's Day party at Hobbs Cafe on Tuesday Feb 14 from 5pm to 7pm.\n"
+            f"For each resident below, decide whether they will {opts}, weighing their 5pm schedule, commitments, "
+            "personality, lifestyle, and how well they know Isabella.\n"
+            + "\n".join(rows)
+        )
+        schema = rsvp_batch_schema(names, allow_maybe=allow_maybe)
+        self._note_role("rsvp", "attempted")
+
+        def on_done(res: Optional[Dict[str, Any]]) -> None:
+            with self._lock:
+                if not res or not isinstance(res.get("decisions"), list):
+                    self._note_role("rsvp", "fallbacks")
+                    return
+                self._note_role("rsvp", "completed")
+                for item in res["decisions"]:
+                    if not isinstance(item, dict):
+                        continue
+                    aname = str(item.get("agent") or "")
+                    ans = str(item.get("rsvp") or "").strip().lower()
+                    reason = str(item.get("reason") or "").strip()[:80]
+                    ag = self.agents.get(aname)
+                    if ag is None or not ag.knows_party or ag.name == "Isabella Rodriguez":
+                        continue
+                    if ans == "attend":
+                        ag.party_rsvp = "attend"
+                        ag.ensure_party_in_plan(day_idx)
+                        ag.memory.add(
+                            f"{ag.name} decided to attend Isabella's Valentine's Day party ({reason or 'free at 5pm'}).",
+                            kind="thought", sim_min=self.sim_min, importance=6,
+                        )
+                    elif ans == "decline":
+                        ag.party_rsvp = "decline"
+                        ag.remove_party_from_plan()
+                        ag.memory.add(
+                            f"{ag.name} decided to decline Isabella's Valentine's Day party ({reason or 'other plans'}).",
+                            kind="thought", sim_min=self.sim_min, importance=5,
+                        )
+
+        def on_drop(_reason: str) -> None:
+            with self._lock:
+                self._note_role("rsvp", "fallbacks")
+
+        ok = self.llm.enqueue(
+            priority=3,
+            job_key=f"rsvp:{day_idx}:{phase}:{names[0]}",
+            job_type="rsvp",
+            system_prompt=SYSTEM_PREFIX,
+            user_prompt=user,
+            schema_name="rsvp",
+            schema=schema,
+            max_tokens=40 + 36 * len(batch),
+            callback=on_done,
+            stale=lambda: self._day() > PARTY_DAY,
+            on_drop=on_drop,
+        )
+        if ok:
+            for ag in batch:
+                ag.rsvp_requested_day = day_idx * 2 + phase
+            if self.llm_adaptive:
+                self._take_budget(0.5)
+        else:
+            self._note_role("rsvp", "fallbacks")
 
     def _maybe_midday_reflection(self, day_idx: int, mod: int) -> None:
         if mod < 11 * 60 or mod >= 21 * 60 or self.llm_reflections in ("0", "off", "false", "no"):
@@ -2383,8 +2560,12 @@ class TinyvilleSimulation:
                 ag.memory.reset_importance_accumulator()
                 snap = self._reflection_snapshot(ag, day_idx)
                 if snap is not None:
-                    res = self._compute_reflection(snap)
-                    self._apply_reflection(ag, day_idx, res)
+                    if self._ticker_thread is not None and not self._stop:
+                        # Embedding-heavy keyword extraction must not run on the tick
+                        # (it caused ~140 ms ticks on the Jetson).
+                        self.__dict__.setdefault("_midday_reflection_jobs", []).append((ag, day_idx))
+                    else:
+                        self._apply_reflection(ag, day_idx, self._compute_reflection(snap))
                 break
 
     # ------------------------------------------------------------------ reflection (code)
@@ -2404,7 +2585,7 @@ class TinyvilleSimulation:
         ag, day, bits = pending[0]
         if self._enqueue_reflection(ag, day, bits):
             pending.pop(0)
-            self._take_budget()
+            self._take_budget(0.5)
             self.budget_stats["reflect_llm"] += 1
 
     def _reflection_snapshot(self, ag: Agent, day_idx: int) -> Optional[Dict[str, Any]]:
@@ -2451,11 +2632,16 @@ class TinyvilleSimulation:
         state = self.__dict__.get("_reflection_work")
         evening = mod >= 21 * 60 + 30
         if state is None:
-            if not evening:
+            if not evening and not self.__dict__.get("_midday_reflection_jobs"):
                 return
             state = {"backlog": [], "jobs": queue.Queue(), "results": queue.Queue(),
                      "thread": None, "inflight": False}
             self._reflection_work = state
+        # v0.4.1: midday reflections are computed on the same background thread.
+        midday = self.__dict__.get("_midday_reflection_jobs")
+        if midday:
+            state["backlog"].extend(midday)
+            midday.clear()
 
         if evening:
             for name in self.agent_order:
