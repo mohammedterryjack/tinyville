@@ -108,7 +108,7 @@ def conversation_schema(valid_sectors: Sequence[str]) -> Dict[str, Any]:
                 "minItems": 2,
                 "maxItems": 2,
             },
-            "summary": {"type": "string", "maxLength": 100},
+            "summary": {"type": "string", "maxLength": 160},
             "replan_sector": {"type": "string", "enum": sector_enum},
             "rel_delta": {"type": "string", "enum": ["warmer", "neutral", "cooler"]},
             "rel_note": {"type": "string", "maxLength": 60},

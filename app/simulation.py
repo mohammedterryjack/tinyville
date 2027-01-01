@@ -372,6 +372,15 @@ def good_text(text: Any, min_words: int = 2) -> bool:
     return is_english(t) and not is_fragment(t, min_words)
 
 
+# Narration or instructions leaking into a spoken line.
+_META_LINE = re.compile(
+    r"^(to start|let me start|i would say|sure,? here|to keep the conversation|to continue the conversation|"
+    r"with a smile,? i say|i say,|the conversation|as an ai)"
+    r"|\b(i could mention|i should say|the conversation so far)\b",
+    re.I,
+)
+
+
 def _hm(s: str) -> int:
     h, m = s.split(":")
     return int(h) * 60 + int(m)
@@ -2090,7 +2099,7 @@ class TinyvilleSimulation:
             f"{speaker.first_name} and {listener.first_name} are chatting. Here is their conversation so far:",
             chat_txt,
             f"Task: what should {speaker.first_name} say to {listener.first_name} next? "
-            + (f"Respond directly to what {listener.first_name} just said. " if chat else f"Greet {listener.first_name} or start a topic. ")
+            + (f"Respond directly to what {listener.first_name} just said, in your own words, without repeating it. " if chat else f"Greet {listener.first_name} or start a topic of your own. ")
             + "Say one natural spoken sentence in English, first person, without a name label.",
         ]
         if final:
@@ -2117,14 +2126,24 @@ class TinyvilleSimulation:
             line = line[1:-1].strip()
         return line[:160]
 
-    def _utterance_ok(self, res: Any, speaker: Agent, listener: Agent, final: bool) -> bool:
+    def _utterance_ok(self, res: Any, speaker: Agent, listener: Agent, final: bool,
+                      previous: str = "") -> bool:
         if not isinstance(res, dict):
             return False
         line = self._clean_utterance(res.get("utterance"), speaker, listener)
         if not good_text(line, min_words=1):
             return False
+        # A spoken line that stops without ending punctuation was cut off.
+        if len(re.findall(r"[A-Za-z']+", line)) > 2 and line[-1] not in ".!?":
+            return False
+        if _META_LINE.search(line):
+            return False
         if final:
-            if not good_text(res.get("summary"), min_words=3):
+            summary = clean_model_text(res.get("summary"))
+            if not good_text(summary, min_words=3):
+                return False
+            # Summaries are written as a sentence; without an ending they were cut off by maxLength.
+            if summary[-1] not in ".!?":
                 return False
             note = clean_model_text(res.get("rel_note"))
             if note and (not is_english(note) or is_fragment(note, min_words=1)):
@@ -2184,7 +2203,7 @@ class TinyvilleSimulation:
             max_tokens=200 if final else 60,
             callback=on_done,
             validator=(lambda r: (isinstance(r, dict) and isinstance(r.get("turns"), list) and self._legacy_turns_ok(r, first, second))
-                       or self._utterance_ok(r, speaker, listener, final)),
+                       or self._utterance_ok(r, speaker, listener, final, chat[-1]["text"] if chat else "")),
         )
 
     def _complete_conversation(
