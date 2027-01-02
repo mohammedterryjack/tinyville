@@ -3478,6 +3478,7 @@ class TinyvilleSimulation:
                     ag.chat_partner or "",
                 ])
             llm = self.llm
+            llm_lat = round(llm.total_latency_s / llm.total_calls, 2) if llm.total_calls else 0.0
             return {
                 "m": self.sim_min,
                 "d": self._day() + 1,
@@ -3490,7 +3491,7 @@ class TinyvilleSimulation:
                 "a": rows,
                 "spread": [[s["label"], s["count"], s["total"]] for s in self.spread_metrics()],
                 "feed": [[f["kind"], f["time"], f["text"]] for f in self.recent_feed[-12:][::-1]],
-                "llm": [1 if llm.healthy else 0, llm.model_name, llm.total_calls, round(llm.total_calls / max(1 / 60.0, self.sim_min / 60.0), 2), llm.queue_depth(), 1 if llm.enabled else 0],
+                "llm": [1 if llm.healthy else 0, llm.model_name, llm.total_calls, round(llm.total_calls / max(1 / 60.0, self.sim_min / 60.0), 2), llm.queue_depth(), 1 if llm.enabled else 0, llm_lat],
             }
 
     def agent_detail(self, name: str) -> Optional[Dict[str, Any]]:
