@@ -2,7 +2,9 @@
 
 **Stanford's Smallville generative agents, running fully offline on an NVIDIA Jetson Orin Nano Super 8 GB.**
 
-![Tinyville town running, with the live town feed](docs/media/town-demo.gif)
+[![Tinyville highlights: the town, conversations, plans and memories](docs/media/highlights-preview.gif)](docs/media/tinyville-highlights.mp4)
+
+<sub>[Watch the highlights video](docs/media/tinyville-highlights.mp4) (73 s). Live v0.6.0 on the Jetson, plus the saved v0.6.0 party run.</sub>
 
 ## What it is
 
@@ -11,23 +13,6 @@ A small pixel-art town where villagers follow their daily routines, chat, rememb
 - **25 villagers** by default: Full Smallville.
 - **Lighter story cast:** switch to the two story groups with the **12** button.
 - Click a resident to see their plans and memories, ask them a question or whisper a rumor.
-
-## Screenshots
-
-<table>
-  <tr>
-    <td width="50%"><a href="docs/media/conversation.png"><img src="docs/media/conversation.png" alt="Mei and John talking, with a speech bubble"></a><br><sub>Residents stop to chat</sub></td>
-    <td width="50%"><a href="docs/media/town-overview.png"><img src="docs/media/town-overview.png" alt="Town overview with 12 residents and the live feed"></a><br><sub>Watch news spread through town</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><a href="docs/media/resident-plan.png"><img src="docs/media/resident-plan.png" alt="Sam Moore's daily plan and interview panel"></a><br><sub>Follow a resident through their day</sub></td>
-    <td width="50%"><a href="docs/media/resident-memories.png"><img src="docs/media/resident-memories.png" alt="Latoya Williams's plan and memory stream"></a><br><sub>See what a resident remembers</sub></td>
-  </tr>
-</table>
-
-<a href="docs/media/full-smallville.png"><img src="docs/media/full-smallville.png" alt="Full Smallville preset with 25 residents" width="100%"></a>
-
-<sub>Full Smallville with all 25 residents. Images and the GIF were captured from v0.3.1 running locally on a PC.</sub>
 
 ## How it works
 
